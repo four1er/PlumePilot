@@ -1,0 +1,290 @@
+import CoreGraphics
+import CoreImage
+import CoreVideo
+import Foundation
+import ImageIO
+import PlumeCore
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+struct LiveScreenFrame: Sendable {
+    let id: UInt64
+    let cgImage: CGImage
+    let jpeg: Data
+    let signature: LumaSignature
+    let diffMetrics: LumaSignature.DiffMetrics?
+    let encodeMs: Double
+    let geometry: CaptureGeometry
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let capturedAt: ContinuousClock.Instant
+}
+
+/// Continuously captures the entire Primary Display (`CGMainDisplayID`),
+/// excluding all windows owned by our own process (`getpid()`) so HUD & Canopy overlays never leak into model vision.
+final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private struct RawFrame: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+        let signature: LumaSignature
+        let capturedAt: ContinuousClock.Instant
+    }
+
+    private let lock = NSLock()
+    private var latestRaw: RawFrame?
+    private var lastEmittedSignature: LumaSignature?
+    private var lastEmittedTime: ContinuousClock.Instant?
+    private var nextID: UInt64 = 0
+    private var streamError: String?
+    private var geometrySnapshot: CaptureGeometry
+    private var continuation: AsyncStream<LiveScreenFrame>.Continuation?
+
+    private let sampleQueue = DispatchQueue(label: "dev.plumepilot.screen-capture", qos: .userInteractive)
+    private let encodeQueue = DispatchQueue(label: "dev.plumepilot.screen-encode", qos: .userInitiated)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private var scStream: SCStream?
+    private var encodingInFlight = false
+
+    init(initialGeometry: CaptureGeometry = PrimaryScreen.fallbackGeometry()) {
+        self.geometrySnapshot = initialGeometry
+        super.init()
+    }
+
+    func updateGeometry(_ geometry: CaptureGeometry) {
+        lock.withLock {
+            geometrySnapshot = geometry
+        }
+    }
+
+    /// Starts continuous 30fps capture of `CGMainDisplayID()`, emitting frames immediately on material visual change.
+    func start() async throws -> AsyncStream<LiveScreenFrame> {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw PlumeError("尚未获得屏幕录制权限，请在设置中授权后重试。")
+        }
+        let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let mainID = CGMainDisplayID()
+        guard let scDisplay = shareable.displays.first(where: { $0.displayID == mainID }) else {
+            throw PlumeError("未找到主显示器 (CGMainDisplayID)。")
+        }
+
+        let ownPID = getpid()
+        let excludedApps = shareable.applications.filter { $0.processID == ownPID }
+        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+
+        let config = SCStreamConfiguration()
+        let maxLongEdge: CGFloat = 1280.0
+        let naturalScale = CGFloat(filter.pointPixelScale)
+        let downscale = min(naturalScale, maxLongEdge / max(CGFloat(scDisplay.width), CGFloat(scDisplay.height)))
+        config.width = max(640, Int((CGFloat(scDisplay.width) * downscale).rounded()))
+        config.height = max(360, Int((CGFloat(scDisplay.height) * downscale).rounded()))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+        config.queueDepth = 3
+        config.showsCursor = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+
+        let (stream, cont) = AsyncStream.makeStream(
+            of: LiveScreenFrame.self,
+            bufferingPolicy: .bufferingNewest(2)
+        )
+        lock.withLock {
+            continuation = cont
+            streamError = nil
+            lastEmittedSignature = nil
+            lastEmittedTime = nil
+        }
+
+        let capture = SCStream(filter: filter, configuration: config, delegate: self)
+        try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        try await capture.startCapture()
+        self.scStream = capture
+        Stage.record(.screenStreamStarted)
+        return stream
+    }
+
+    func stop() {
+        let capture = scStream
+        scStream = nil
+        lock.withLock {
+            continuation?.finish()
+            continuation = nil
+            latestRaw = nil
+        }
+        capture?.stopCapture { _ in }
+    }
+
+    /// Encodes and returns the freshest captured pixel buffer on demand (e.g., right before a model decision turn),
+    /// even if the screen has been static since the last emitted change event.
+    func snapshotLatest(forceFreshEncode: Bool = false) -> LiveScreenFrame? {
+        let state: (raw: RawFrame?, prevSig: LumaSignature?, geometry: CaptureGeometry) = lock.withLock {
+            (latestRaw, lastEmittedSignature, geometrySnapshot)
+        }
+        guard let raw = state.raw else { return nil }
+        let t0 = ContinuousClock.now
+        guard let encoded = encodeJPEG(from: raw.buffer) else { return nil }
+        let encodeMs = DebugTraceStore.ms(t0.duration(to: .now))
+        let diff = state.prevSig.map { raw.signature.diff(from: $0) }
+        let frameID: UInt64 = lock.withLock {
+            if forceFreshEncode || nextID == 0 {
+                nextID &+= 1
+                lastEmittedSignature = raw.signature
+                lastEmittedTime = raw.capturedAt
+            }
+            return nextID
+        }
+        return LiveScreenFrame(
+            id: frameID,
+            cgImage: encoded.cgImage,
+            jpeg: encoded.jpeg,
+            signature: raw.signature,
+            diffMetrics: diff,
+            encodeMs: encodeMs,
+            geometry: state.geometry,
+            pixelWidth: encoded.width,
+            pixelHeight: encoded.height,
+            capturedAt: raw.capturedAt
+        )
+    }
+
+    func failureMessage() -> String? {
+        lock.withLock { streamError }
+    }
+
+    // MARK: - SCStreamDelegate & SCStreamOutput
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        Stage.record(.screenStreamFailed)
+        lock.withLock {
+            streamError = error.localizedDescription
+            continuation?.finish()
+            continuation = nil
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+            let attachments = (CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]])?.first,
+            let rawStatus = attachments[.status] as? Int,
+            let status = SCFrameStatus(rawValue: rawStatus)
+        else { return }
+
+        if status == .stopped || status == .blank {
+            return
+        }
+        guard status == .complete, let pixelBuffer = sampleBuffer.imageBuffer else { return }
+        guard let signature = Self.extractLumaSignature(from: pixelBuffer) else { return }
+
+        let now = ContinuousClock.now
+        let raw = RawFrame(buffer: pixelBuffer, signature: signature, capturedAt: now)
+
+        let shouldEncode: Bool = lock.withLock {
+            latestRaw = raw
+            guard !encodingInFlight else { return false }
+            guard let prevSig = lastEmittedSignature, let prevTime = lastEmittedTime else {
+                encodingInFlight = true
+                return true
+            }
+            // Throttle continuous change emission to ~8 Hz max while always keeping 30 Hz raw buffer ready for `snapshotLatest()`
+            guard prevTime.duration(to: now) >= .milliseconds(120) else { return false }
+            if signature.diff(from: prevSig).isMaterialChange {
+                encodingInFlight = true
+                return true
+            }
+            return false
+        }
+
+        guard shouldEncode else { return }
+
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.withLock { self.encodingInFlight = false }
+            }
+            let t0 = ContinuousClock.now
+            guard let encoded = self.encodeJPEG(from: raw.buffer) else { return }
+            let encodeMs = DebugTraceStore.ms(t0.duration(to: .now))
+            let emitted: (frame: LiveScreenFrame, cont: AsyncStream<LiveScreenFrame>.Continuation?, isFirst: Bool) =
+                self.lock.withLock {
+                    let first = (self.nextID == 0)
+                    let diff = self.lastEmittedSignature.map { raw.signature.diff(from: $0) }
+                    self.nextID &+= 1
+                    self.lastEmittedSignature = raw.signature
+                    self.lastEmittedTime = raw.capturedAt
+                    let f = LiveScreenFrame(
+                        id: self.nextID,
+                        cgImage: encoded.cgImage,
+                        jpeg: encoded.jpeg,
+                        signature: raw.signature,
+                        diffMetrics: diff,
+                        encodeMs: encodeMs,
+                        geometry: self.geometrySnapshot,
+                        pixelWidth: encoded.width,
+                        pixelHeight: encoded.height,
+                        capturedAt: raw.capturedAt
+                    )
+                    return (f, self.continuation, first)
+                }
+            if emitted.isFirst {
+                Stage.record(.firstFrame)
+            } else {
+                Stage.record(.frameChanged)
+            }
+            emitted.cont?.yield(emitted.frame)
+        }
+    }
+
+    // MARK: - Fast Luma Grid & ImageIO JPEG Encoding
+
+    private static func extractLumaSignature(from pixelBuffer: CVPixelBuffer) -> LumaSignature? {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width >= LumaSignature.columns, height >= LumaSignature.rows,
+            let base = CVPixelBufferGetBaseAddress(pixelBuffer)
+        else { return nil }
+
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var samples = [UInt8]()
+        samples.reserveCapacity(LumaSignature.count)
+
+        for row in 0..<LumaSignature.rows {
+            let y = min(height - 1, (row * height + height / (2 * LumaSignature.rows)) / LumaSignature.rows)
+            let rowOffset = y * bytesPerRow
+            for col in 0..<LumaSignature.columns {
+                let x = min(width - 1, (col * width + width / (2 * LumaSignature.columns)) / LumaSignature.columns)
+                let offset = rowOffset + x * 4
+                let b = Int(ptr[offset])
+                let g = Int(ptr[offset + 1])
+                let r = Int(ptr[offset + 2])
+                let luma = UInt8(min(255, (r * 77 + g * 150 + b * 29) >> 8))
+                samples.append(luma)
+            }
+        }
+        return LumaSignature(samples: samples)
+    }
+
+    private func encodeJPEG(from pixelBuffer: CVPixelBuffer) -> (jpeg: Data, cgImage: CGImage, width: Int, height: Int)? {
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0,
+            let cgImage = ciContext.createCGImage(ciImage, from: extent)
+        else { return nil }
+
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.72,
+        ]
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (mutableData as Data, cgImage, cgImage.width, cgImage.height)
+    }
+}

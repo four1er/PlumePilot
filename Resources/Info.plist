@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleIdentifier</key><string>dev.plumepilot.mac</string>
+<key>CFBundleName</key><string>PlumePilot</string>
+<key>CFBundleDisplayName</key><string>PlumePilot</string>
+<key>CFBundleExecutable</key><string>PlumePilot</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.6.0</string>
+<key>CFBundleVersion</key><string>10</string>
+<key>CFBundleIconFile</key><string>PlumePilot</string>
+<key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSScreenCaptureUsageDescription</key><string>会话期间实时观测主屏幕画面（自动排除助手自身界面），按需向你选择的模型发送关键帧。</string>
+<key>NSMicrophoneUsageDescription</key><string>开启语音协作后持续在本机听写，支持随时开口打断与改口；关闭会话即停止。</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>使用本机流式语音识别将会话语音实时转为指令。</string>
+</dict>
+</plist>
