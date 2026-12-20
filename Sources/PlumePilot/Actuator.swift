@@ -15,6 +15,7 @@ actor DesktopActuator {
     private let showPointerCallback: @MainActor @Sendable (CGPoint, CaptureGeometry, Bool) -> Void
     private let defocusHUDCallback: @MainActor @Sendable () -> Void
     private let notifySyntheticPointer: @Sendable (CGPoint) -> Void
+    private var activeClipboardRestoreTask: Task<Void, Never>?
 
     init(
         axInspector: AXInspector,
@@ -28,12 +29,74 @@ actor DesktopActuator {
         self.notifySyntheticPointer = notifySyntheticPointer
     }
 
-    /// Dynamic pre-flight check for coordinate-based actions that didn't carry a static `#ref`
-    /// (catches password fields or high-stakes buttons discovered via live spatial hit-testing).
+    /// Zero-side-effect SSE First-Step `Pointer Pre-Glide` for COMMITTED turns only:
+    /// Strictly gated by `ticket` & `gate.isValid(ticket)` so revoked/interrupted turns never move the physical cursor.
+    func preGlidePointer(
+        for step: AgentStep,
+        ticket: ActionGate.Ticket,
+        gate: ActionGate,
+        geometry: CaptureGeometry,
+        uiContext: UIContextSnapshot?
+    ) async -> NormalizedPoint? {
+        guard AXIsProcessTrusted(), CGMainDisplayID() == geometry.displayID, gate.isValid(ticket) else { return nil }
+        let target: CGPoint
+        switch step {
+        case .click(let ref, let x, let y, _, _, _),
+            .move(let ref, let x, let y),
+            .scroll(let ref, let x, let y, _, _),
+            .type(_, let ref, let x, let y, _, _):
+            guard ref != nil || (x != nil && y != nil) else { return nil }
+            guard let resolved = try? await resolvePoint(ref: ref, x: x, y: y, geometry: geometry, uiContext: uiContext) else {
+                return nil
+            }
+            target = resolved
+        case .drag(let fromX, let fromY, _, _):
+            target = geometry.toQuartz(NormalizedPoint(x: fromX, y: fromY))
+        default:
+            return nil
+        }
+
+        let clampedDest = clampToPrimary(target, geometry: geometry)
+        let start = currentMouseQuartzLocation(in: geometry)
+        let dist = hypot(clampedDest.x - start.x, clampedDest.y - start.y)
+        guard dist > 4.0 else { return geometry.toNormalized(clampedDest) }
+
+        let steps = min(6, max(1, Int(dist / 110.0)))
+        let src = makeTaggedEventSource()
+        let cb = showPointerCallback
+        for i in 1...steps {
+            if Task.isCancelled || !gate.isValid(ticket) { return nil }
+            let t = CGFloat(i) / CGFloat(steps)
+            let eased = 1.0 - pow(1.0 - t, 2.0)
+            let pt = clampToPrimary(
+                CGPoint(
+                    x: start.x + (clampedDest.x - start.x) * eased,
+                    y: start.y + (clampedDest.y - start.y) * eased
+                ),
+                geometry: geometry
+            )
+            if let moveEvent = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                notifySyntheticPointer(pt)
+                stampAndPost(moveEvent)
+            }
+            if i == steps {
+                await MainActor.run { cb(pt, geometry, false) }
+            }
+            if steps > 1 {
+                try? await Task.sleep(for: .milliseconds(6))
+            }
+        }
+        return geometry.toNormalized(clampedDest)
+    }
+
+    /// Dynamic pre-flight check for coordinate-based actions (`click` / `type` without `#ref`)
+    /// combining live spatial AX hit-testing with `UIContextSnapshot` (including Vision OCR `[text]` labels).
     func dynamicSafetyRecheck(
         for step: AgentStep,
         geometry: CaptureGeometry,
-        mode: ExecutionMode
+        uiContext: UIContextSnapshot? = nil,
+        mode: ExecutionMode,
+        priorFocusedRef: String? = nil
     ) async -> SafetyPolicy.Decision {
         if mode == .guideOnly {
             return .deny(reason: "当前为「仅视觉引导」模式，不执行实际键鼠操作。")
@@ -41,12 +104,12 @@ actor DesktopActuator {
         switch step {
         case .click(let ref, let x, let y, _, _, _) where ref == nil && x != nil && y != nil:
             let pt = geometry.toQuartz(NormalizedPoint(x: x!, y: y!))
-            if let hit = await axInspector.inspectHit(at: pt) {
+            if let hit = axInspector.inspectHit(at: pt) {
                 if hit.secure {
                     return .confirm(reason: "目标位置是密码安全输入框")
                 }
                 if !hit.label.isEmpty {
-                    let normPt = geometry.toNormalized(pt) ?? NormalizedPoint(x: 500, y: 500)
+                    let normPt = geometry.toNormalized(pt) ?? NormalizedPoint(x: x!, y: y!)
                     let syntheticEl = UIElementSnapshot(
                         ref: "hit",
                         role: hit.role,
@@ -55,14 +118,42 @@ actor DesktopActuator {
                         secure: hit.secure,
                         pressable: true
                     )
+                    let mergedElements = [syntheticEl] + (uiContext?.elements ?? [])
                     let syntheticCtx = UIContextSnapshot(
-                        observationID: 0,
-                        frontmostApp: "",
-                        pid: 0,
-                        elements: [syntheticEl]
+                        observationID: uiContext?.observationID ?? 0,
+                        frontmostApp: uiContext?.frontmostApp ?? "",
+                        pid: uiContext?.pid ?? 0,
+                        elements: mergedElements
                     )
                     let checkStep = AgentStep.click(ref: "hit", x: x, y: y, button: .left, count: 1, modifiers: [])
-                    return SafetyPolicy.evaluate(step: checkStep, context: syntheticCtx, mode: mode)
+                    return SafetyPolicy.evaluate(step: checkStep, context: syntheticCtx, mode: mode, priorFocusedRef: priorFocusedRef)
+                }
+            }
+        case .type(let text, let ref, let x, let y, let clearFirst, let submit) where ref == nil && x != nil && y != nil:
+            let pt = geometry.toQuartz(NormalizedPoint(x: x!, y: y!))
+            if let hit = axInspector.inspectHit(at: pt) {
+                if hit.secure {
+                    return .deny(reason: "目标位置是密码安全输入框，助手不会代填密码。")
+                }
+                if !hit.label.isEmpty {
+                    let normPt = geometry.toNormalized(pt) ?? NormalizedPoint(x: x!, y: y!)
+                    let syntheticEl = UIElementSnapshot(
+                        ref: "hit",
+                        role: hit.role,
+                        label: hit.label,
+                        box: NormalizedRect(x: normPt.x, y: normPt.y, width: 20, height: 20),
+                        secure: hit.secure,
+                        editable: true
+                    )
+                    let mergedElements = [syntheticEl] + (uiContext?.elements ?? [])
+                    let syntheticCtx = UIContextSnapshot(
+                        observationID: uiContext?.observationID ?? 0,
+                        frontmostApp: uiContext?.frontmostApp ?? "",
+                        pid: uiContext?.pid ?? 0,
+                        elements: mergedElements
+                    )
+                    let checkStep = AgentStep.type(text: text, ref: "hit", x: x, y: y, clearFirst: clearFirst, submit: submit)
+                    return SafetyPolicy.evaluate(step: checkStep, context: syntheticCtx, mode: mode, priorFocusedRef: priorFocusedRef)
                 }
             }
         default:
@@ -76,7 +167,11 @@ actor DesktopActuator {
         ticket: ActionGate.Ticket,
         gate: ActionGate,
         geometry: CaptureGeometry,
-        uiContext: UIContextSnapshot?
+        uiContext: UIContextSnapshot?,
+        desiredFullScreen: Bool? = nil,
+        previouslyClickedRefInBatch: String? = nil,
+        previousStepTriggeredUI: Bool = false,
+        followedByTypeInBatch: Bool = false
     ) async throws -> (receipt: String, actuatedPoint: NormalizedPoint?) {
         guard await gate.awaitReady(ticket) else {
             throw CancellationError()
@@ -114,6 +209,30 @@ actor DesktopActuator {
 
         case .click(let ref, let x, let y, let button, let count, let modifiers):
             try requireAccessibility()
+            // Fast-path skip when a `[click(#ref), type(...)]` micro-batch re-clicks an ALREADY focused editable input in the frontmost app!
+            if followedByTypeInBatch,
+                let ref,
+                button == .left,
+                count == 1,
+                modifiers.isEmpty,
+                let el = uiContext?.element(forRef: ref),
+                el.editable && !el.secure
+            {
+                let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+                let liveFocus = axInspector.inspectLiveFocus(
+                    targetRef: ref,
+                    observationID: uiContext?.observationID,
+                    geometry: geometry
+                )
+                if liveFocus.matchesTargetHandle && liveFocus.hasEditableFocus && !liveFocus.isSecureFocus && frontPID == liveFocus.pid {
+                    let pt = geometry.toQuartz(el.activationPoint)
+                    let cb = showPointerCallback
+                    await MainActor.run { cb(pt, geometry, false) }
+                    Stage.record(.stepExecuted)
+                    return ("\(step.summary) 已聚焦就绪", el.activationPoint)
+                }
+            }
+
             // Resolve exact live zero-offset AX control center (or Vision #ID center / 0..1000 fallback coordinate)
             let target = try await resolvePoint(
                 ref: ref, x: x, y: y,
@@ -132,17 +251,22 @@ actor DesktopActuator {
             // subclasses with no-op `accessibilityPerformPress` stubs NEVER silently swallow clicks!
             let isMenuItemRef = ref.flatMap { uiContext?.element(forRef: $0)?.role == "menuitem" } ?? false
             if let ref, isMenuItemRef, button == .left, count == 1, modifiers.isEmpty,
-                let nativeResult = await axInspector.performNativePressIfSupported(forRef: ref, geometry: geometry),
+                let nativeResult = axInspector.performNativePressIfSupported(
+                    forRef: ref,
+                    observationID: uiContext?.observationID,
+                    geometry: geometry
+                ),
                 nativeResult.pressed
             {
+                ObservationHandleStore.invalidateWindowListCache()
                 Stage.record(.stepExecuted)
-                try? await Task.sleep(for: .milliseconds(60))
+                try await Task.sleep(for: .milliseconds(14))
                 return ("\(step.summary) 已精准触发", geometry.toNormalized(target))
             }
 
             try postClick(at: target, button: button, count: count, modifiers: modifiers)
             Stage.record(.stepExecuted)
-            try? await Task.sleep(for: .milliseconds(60))
+            try await Task.sleep(for: .milliseconds(14))
             return ("\(step.summary) 已执行", geometry.toNormalized(target))
 
         case .drag(let fromX, let fromY, let toX, let toY):
@@ -181,55 +305,179 @@ actor DesktopActuator {
         case .type(let text, let ref, let x, let y, let clearFirst, let submit):
             try requireAccessibility()
             var typedTargetNorm: NormalizedPoint?
-            if ref != nil || (x != nil && y != nil) {
+            let obsID = uiContext?.observationID
+
+            // Event-driven focus settle when the preceding step in the same micro-batch spawned a dynamic inline input
+            // inside an AX-rich window (skips polling on `.sparseInterior` / `.none` custom DirectUI/canvas windows):
+            if (ref == nil && x == nil && y == nil) && previousStepTriggeredUI && (uiContext?.axCoverage ?? .rich) == .rich {
+                _ = await axInspector.awaitEditableFocusSettle(geometry: geometry, maxWaitMs: 160)
+            }
+
+            // Single consolidated IPC read for live focus state before deciding whether to click
+            var effectiveRef = ref
+            var normalizedRef = effectiveRef.map(UIElementSnapshot.normalizeRef)
+            var liveFocus = axInspector.inspectLiveFocus(
+                targetRef: normalizedRef,
+                observationID: obsID,
+                geometry: geometry
+            )
+            // Defense-in-depth for click-activated inputs (`_preventAutoFocus` custom search bars where `invoke_menu` opens a popup
+            // without spawning an AppKit field editor): when `type` omits `ref`/`x`/`y`, live keyboard focus is NOT editable,
+            // and the active window exposes a unique single-line `{editable}` text input, click that input's live center first!
+            if effectiveRef == nil && x == nil && y == nil && !liveFocus.hasEditableFocus && uiContext?.focusedRef == nil {
+                let singleLineEditables = (uiContext?.elements ?? []).filter {
+                    $0.editable && !$0.secure && $0.enabled && $0.role != "textarea" && $0.box.height <= 85
+                }
+                if singleLineEditables.count == 1 {
+                    effectiveRef = singleLineEditables[0].ref
+                    normalizedRef = UIElementSnapshot.normalizeRef(singleLineEditables[0].ref)
+                }
+            }
+            let refSnapshot = normalizedRef.flatMap { uiContext?.element(forRef: $0) }
+
+            let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+            let targetAlreadyFocusedInFrontApp = liveFocus.matchesTargetHandle
+                && liveFocus.hasEditableFocus
+                && !liveFocus.isSecureFocus
+                && (frontPID == liveFocus.pid)
+            let sameAsJustClickedRef = (normalizedRef != nil && normalizedRef == previouslyClickedRefInBatch)
+            let skipNonEditableClickBecauseEditorOpen = (refSnapshot?.editable == false && liveFocus.hasEditableFocus)
+
+            if (effectiveRef != nil || (x != nil && y != nil))
+                && !sameAsJustClickedRef
+                && !targetAlreadyFocusedInFrontApp
+                && !skipNonEditableClickBecauseEditorOpen
+            {
                 let target = try await resolvePoint(
-                    ref: ref, x: x, y: y,
+                    ref: effectiveRef, x: x, y: y,
                     geometry: geometry, uiContext: uiContext
                 )
                 typedTargetNorm = geometry.toNormalized(target)
                 await activateExternalAppAtPointIfNeeded(target, geometry: geometry)
                 try await smoothGlidePointer(to: target, geometry: geometry, ticket: ticket, gate: gate)
                 guard gate.admitStep(ticket, condition: !Task.isCancelled) else { throw CancellationError() }
-                if let ref {
-                    _ = await axInspector.performNativePressIfSupported(forRef: ref, geometry: geometry)
+                if let normalizedRef {
+                    _ = axInspector.focusEditableElementIfSupported(
+                        forRef: normalizedRef,
+                        observationID: obsID,
+                        geometry: geometry
+                    )
                 }
                 let cb = showPointerCallback
                 await MainActor.run { cb(target, geometry, true) }
                 try postClick(at: target, button: .left, count: 1, modifiers: [])
-                try await Task.sleep(for: .milliseconds(90))
+                // Event-driven focus settle (`0–12ms` on responsive UIs instead of a hardcoded 75ms blind sleep!)
+                if (uiContext?.axCoverage ?? .rich) == .rich {
+                    _ = await axInspector.awaitEditableFocusSettle(geometry: geometry, maxWaitMs: 65)
+                } else {
+                    try await Task.sleep(for: .milliseconds(35))
+                }
+                liveFocus = axInspector.inspectLiveFocus(
+                    targetRef: normalizedRef,
+                    observationID: obsID,
+                    geometry: geometry
+                )
             } else {
                 await ensureExternalTargetAppActiveIfNeeded(geometry: geometry)
             }
             // Re-verify we did not land inside a password field!
-            if let hit = await axInspector.inspectHit(at: currentMouseQuartzLocation(in: geometry)), hit.secure {
+            if liveFocus.isSecureFocus {
                 throw PlumeError("目标为密码安全输入框，已停止自动输入，请亲自输入密码。")
             }
-            guard gate.admitStep(ticket, condition: !Task.isCancelled) else { throw CancellationError() }
-            if clearFirst {
-                try postKey(key: "a", modifiers: [.command])
-                try await Task.sleep(for: .milliseconds(35))
-                try postKey(key: "delete", modifiers: [])
-                try await Task.sleep(for: .milliseconds(35))
+            if !liveFocus.hasEditableFocus, let hit = axInspector.inspectHit(at: currentMouseQuartzLocation(in: geometry)), hit.secure {
+                throw PlumeError("目标为密码安全输入框，已停止自动输入，请亲自输入密码。")
             }
-            try await pasteTextPreservingClipboard(text, ticket: ticket, gate: gate)
+            if let nonTextRole = liveFocus.nonEditableFocusedRole {
+                throw PlumeError("当前焦点位于非文本控件 (\(nonTextRole)) 而非可编辑输入框，已拦截输入以防误操作文件或列表，请先激活文本输入框。")
+            }
+            guard gate.admitStep(ticket, condition: !Task.isCancelled) else { throw CancellationError() }
+
+            // Safe Single-Line `clearFirst` Guard:
+            // Only send `⌘A + Delete` inside single-line fields (`textfield` / `searchfield` / `combobox` or height <= 85);
+            // NEVER wipe an entire multi-line code/document editor (`textarea` / height > 85)!
+            if clearFirst {
+                let snapIsMultiLine = (refSnapshot?.role == "textarea") || ((refSnapshot?.box.height ?? 0) > 85)
+                let liveIsMultiLine = (liveFocus.hasEditableFocus && !liveFocus.isSingleLineEditable && liveFocus.editableBoxHeightNorm > 85)
+                if !snapIsMultiLine && !liveIsMultiLine {
+                    try postKey(key: "a", modifiers: [.command])
+                    try await Task.sleep(for: .milliseconds(22))
+                    try postKey(key: "delete", modifiers: [])
+                    try await Task.sleep(for: .milliseconds(20))
+                    // Menu-independent single-line clear fallback (`⌘→` + `⇧⌘←` + `Delete` via `NSStandardKeyBindingResponding`):
+                    // Clears stale text reliably even in custom apps where `Edit > Select All (⌘A)` is disabled in `NSMenu`.
+                    if axInspector.editableElementStillHasNonEmptyText(
+                        forRef: normalizedRef,
+                        observationID: obsID,
+                        geometry: geometry
+                    ) {
+                        try postKey(key: "right", modifiers: [.command])
+                        try await Task.sleep(for: .milliseconds(10))
+                        try postKey(key: "left", modifiers: [.command, .shift])
+                        try await Task.sleep(for: .milliseconds(14))
+                        try postKey(key: "delete", modifiers: [])
+                        try await Task.sleep(for: .milliseconds(16))
+                    }
+                }
+            }
+
+            // 3-Tier Native Text Injection:
+            // - Single-line text (<= 160 UTF-16 units, no newlines): direct hardware UTF-16 Unicode events (`keyboardSetUnicodeString`),
+            //   zero `NSPasteboard` touch, zero clipboard restore race, bypasses CJK Pinyin IME pre-edit, and never triggers `⌘V` file-paste!
+            // - Multi-line code/blocks or long payloads (> 160 UTF-16 units): serialized transactional clipboard paste.
+            if !text.contains("\n") && !text.contains("\r") && text.utf16.count <= 160 {
+                try await typeUnicodeCharactersDirectly(text, ticket: ticket, gate: gate)
+            } else {
+                try await pasteTextPreservingClipboard(text, ticket: ticket, gate: gate)
+            }
+
             if submit {
                 guard await gate.awaitReady(ticket), gate.admitStep(ticket) else { throw CancellationError() }
-                try await Task.sleep(for: .milliseconds(45))
+                try await Task.sleep(for: .milliseconds(40))
                 try postKey(key: "return", modifiers: [])
             }
             Stage.record(.stepExecuted)
             return ("\(step.summary) 已完成", typedTargetNorm)
 
         case .hotkey(let key, let modifiers):
+            let modSet = Set(modifiers)
+            let cleanKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if modSet == [.command] && cleanKey == "space" {
+                throw PlumeError("已拦截 ⌘Space（多输入法环境下会切换输入法而非打开搜索），请改用 open_app 直接打开目标应用。")
+            }
             try requireAccessibility()
             await ensureExternalTargetAppActiveIfNeeded(geometry: geometry)
-            guard gate.admitStep(ticket, condition: !Task.isCancelled) else {
+            guard await gate.awaitReady(ticket), gate.admitStep(ticket, condition: !Task.isCancelled) else {
                 throw CancellationError()
             }
-            try postKey(key: key, modifiers: modifiers)
+            // OS-native directional/idempotent fullscreen transition (`⌃⌘F`): mutates WindowServer `AXFullScreen` attribute
+            // toward `desiredFullScreen` so apps using `fn+F` (like Chrome) work deterministically and closed-loop retries never bounce back!
+            if modSet == [.control, .command] && cleanKey == "f",
+                let fsReceipt = axInspector.setPrimaryWindowFullScreen(desired: desiredFullScreen, geometry: geometry)
+            {
+                Stage.record(.stepExecuted)
+                try await Task.sleep(for: .milliseconds(160))
+                return (fsReceipt, nil)
+            }
+        // Modified OS command shortcuts (`⌘T`, `⌘S`, `⇧⌘P`) dispatch synchronously via Cocoa `performKeyEquivalent:`;
+        // plain unmodified keys (`up`/`down`/`space` in 60fps `<canvas>` loops) hold >2 frames and settle appropriately.
+        let postHotkeySettleMs = modifiers.isEmpty ? 32 : 12
+        try postKey(key: key, modifiers: modifiers)
+        ObservationHandleStore.invalidateWindowListCache()
+        Stage.record(.stepExecuted)
+        try await Task.sleep(for: .milliseconds(postHotkeySettleMs))
+        return ("\(step.summary) 已触发", nil)
+
+        case .invokeMenu(let path):
+            try requireAccessibility()
+            await ensureExternalTargetAppActiveIfNeeded(geometry: geometry)
+            guard await gate.awaitReady(ticket), gate.admitStep(ticket, condition: !Task.isCancelled) else {
+                throw CancellationError()
+            }
+            let receipt = try axInspector.invokeMenuCommand(path: path, geometry: geometry)
+            ObservationHandleStore.invalidateWindowListCache()
             Stage.record(.stepExecuted)
-            try? await Task.sleep(for: .milliseconds(50))
-            return ("\(step.summary) 已触发", nil)
+            try await Task.sleep(for: .milliseconds(35))
+            return (receipt, nil)
         }
     }
 
@@ -255,19 +503,28 @@ actor DesktopActuator {
                 NSApp.yieldActivation(toApplicationWithBundleIdentifier: targetBundleID)
             }
         }
+        let wasAlreadyRunningOnPrimary = axInspector.appHasOnScreenPrimaryWindow(
+            pid: NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.resolvingSymlinksInPath() == appURL.resolvingSymlinksInPath() })?.processIdentifier ?? -1,
+            geometry: geometry
+        )
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         let runningApp = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
-        await axInspector.recordExternalFrontApp(pid: runningApp.processIdentifier)
+        axInspector.recordExternalFrontApp(pid: runningApp.processIdentifier)
         await yieldAndActivate(runningApp)
-        try? await Task.sleep(for: .milliseconds(180))
+        await awaitApplicationActivationEvent(targetPID: runningApp.processIdentifier, maxWaitMs: wasAlreadyRunningOnPrimary ? 110 : 240)
 
         // Decision #1: If the explicitly requested app's active window opened on a secondary monitor,
         // move and resize ONLY that active window into the Primary Display's visible work area.
-        let relocated = await axInspector.relocateActiveWindowToPrimaryIfNeeded(
-            pid: runningApp.processIdentifier,
-            geometry: geometry
-        )
+        let relocated: Bool
+        if axInspector.appHasOnScreenPrimaryWindow(pid: runningApp.processIdentifier, geometry: geometry) {
+            relocated = false
+        } else {
+            relocated = await axInspector.relocateActiveWindowToPrimaryIfNeeded(
+                pid: runningApp.processIdentifier,
+                geometry: geometry
+            )
+        }
         Stage.record(.stepExecuted)
         let displayName = runningApp.localizedName ?? appURL.deletingPathExtension().lastPathComponent
         return relocated
@@ -301,13 +558,15 @@ actor DesktopActuator {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             let runningBrowser = try await NSWorkspace.shared.open([url], withApplicationAt: browserURL, configuration: config)
-            await axInspector.recordExternalFrontApp(pid: runningBrowser.processIdentifier)
+            axInspector.recordExternalFrontApp(pid: runningBrowser.processIdentifier)
             await yieldAndActivate(runningBrowser)
-            try? await Task.sleep(for: .milliseconds(240))
-            relocated = await axInspector.relocateActiveWindowToPrimaryIfNeeded(
-                pid: runningBrowser.processIdentifier,
-                geometry: geometry
-            )
+            await awaitApplicationActivationEvent(targetPID: runningBrowser.processIdentifier, maxWaitMs: 240)
+            if !axInspector.appHasOnScreenPrimaryWindow(pid: runningBrowser.processIdentifier, geometry: geometry) {
+                relocated = await axInspector.relocateActiveWindowToPrimaryIfNeeded(
+                    pid: runningBrowser.processIdentifier,
+                    geometry: geometry
+                )
+            }
         } else {
             await MainActor.run {
                 defocus()
@@ -315,7 +574,7 @@ actor DesktopActuator {
             }
             try? await Task.sleep(for: .milliseconds(260))
             if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
-                await axInspector.recordExternalFrontApp(pid: front.processIdentifier)
+                axInspector.recordExternalFrontApp(pid: front.processIdentifier)
                 relocated = await axInspector.relocateActiveWindowToPrimaryIfNeeded(
                     pid: front.processIdentifier,
                     geometry: geometry
@@ -330,88 +589,7 @@ actor DesktopActuator {
     }
 
     static func resolveInstalledApp(named query: String) -> URL? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("..") else { return nil }
-
-        let aliases: [String: String] = [
-            "浏览器": "com.apple.Safari",
-            "safari": "com.apple.Safari",
-            "chrome": "com.google.Chrome",
-            "谷歌浏览器": "com.google.Chrome",
-            "访达": "com.apple.finder",
-            "finder": "com.apple.finder",
-            "终端": "com.apple.Terminal",
-            "terminal": "com.apple.Terminal",
-            "备忘录": "com.apple.Notes",
-            "notes": "com.apple.Notes",
-            "设置": "com.apple.systempreferences",
-            "系统设置": "com.apple.systempreferences",
-            "system settings": "com.apple.systempreferences",
-            "计算器": "com.apple.calculator",
-            "calculator": "com.apple.calculator",
-            "日历": "com.apple.iCal",
-            "calendar": "com.apple.iCal",
-            "微信": "com.tencent.xinWeChat",
-            "wechat": "com.tencent.xinWeChat",
-            "vscode": "com.microsoft.VSCode",
-            "visual studio code": "com.microsoft.VSCode",
-        ]
-
-        if let mappedBundleID = aliases[trimmed.lowercased()],
-            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: mappedBundleID)
-        {
-            return url
-        }
-
-        if trimmed.contains("."),
-            let byBundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed)
-        {
-            return byBundle
-        }
-
-        let stripped = (trimmed as NSString).pathExtension.lowercased() == "app"
-            ? (trimmed as NSString).deletingPathExtension
-            : trimmed
-
-        let fm = FileManager.default
-        let searchRoots = [
-            "/Applications",
-            "/System/Applications",
-            "/System/Applications/Utilities",
-            "/Applications/Utilities",
-            "/System/Library/CoreServices",
-            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path,
-        ]
-
-        var exactMatches: [URL] = []
-        var partialMatches: [URL] = []
-
-        for root in searchRoots {
-            guard let items = try? fm.contentsOfDirectory(
-                at: URL(fileURLWithPath: root),
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-
-            for url in items where url.pathExtension.lowercased() == "app" {
-                guard let bundle = Bundle(url: url),
-                    bundle.bundleIdentifier != Bundle.main.bundleIdentifier
-                else { continue }
-                let candidates = [
-                    url.deletingPathExtension().lastPathComponent,
-                    bundle.bundleIdentifier,
-                    bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
-                    bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
-                ].compactMap { $0 }
-
-                if candidates.contains(where: { $0.localizedCaseInsensitiveCompare(stripped) == .orderedSame }) {
-                    exactMatches.append(url.resolvingSymlinksInPath())
-                } else if candidates.contains(where: { $0.localizedCaseInsensitiveContains(stripped) }) {
-                    partialMatches.append(url.resolvingSymlinksInPath())
-                }
-            }
-        }
-        return exactMatches.first ?? partialMatches.first
+        InstalledAppCatalog.resolve(named: query)
     }
 
     // MARK: - Target Resolution & Tagged CGEvent Synthesis
@@ -434,27 +612,69 @@ actor DesktopActuator {
         }
     }
 
-    /// Ensures the external window on the Primary Display at `quartzPoint` holds active focus
-    /// whenever focus is currently on PlumePilot's HUD OR on a secondary-monitor application
-    /// (critical for `scroll`, which unlike `leftMouseDown` does not auto-activate unfocused custom scroll views!).
+    /// Event-driven OS activation barrier: returns in `0ms` if `targetPID` is already frontmost,
+    /// otherwise awaits `NSWorkspace.didActivateApplicationNotification` via native Swift Concurrency `notifications(named:)`
+    /// up to `maxWaitMs` (zero blind fixed sleeps, automatic observer teardown on task group exit).
+    private func awaitApplicationActivationEvent(targetPID: pid_t, maxWaitMs: Int) async {
+        let alreadyFront = await MainActor.run {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+        }
+        if alreadyFront { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for await note in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didActivateApplicationNotification) {
+                    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                        app.processIdentifier == targetPID
+                    {
+                        return
+                    }
+                }
+            }
+            group.addTask {
+                if await MainActor.run(body: { NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID }) {
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(maxWaitMs))
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func waitUntilFrontmost(targetPID: pid_t, maxWaitMs: Int) async {
+        await awaitApplicationActivationEvent(targetPID: targetPID, maxWaitMs: maxWaitMs)
+    }
+
+    /// Ensures the external window on the Primary Display at `quartzPoint` holds active focus.
+    /// IMPORTANT: When `targetApp` is ALREADY frontmost (`frontPID == targetApp.processIdentifier`), do NOT call `AXRaise` / `AXMain`
+    /// unconditionally—leaving intra-window HTML5 `<canvas>` / WebGL / inline editor focus 100% undisturbed!
     private func activateExternalAppAtPointIfNeeded(_ quartzPoint: CGPoint, geometry: CaptureGeometry) async {
         let defocus = defocusHUDCallback
         let frontPID = await MainActor.run {
             defocus()
             return NSWorkspace.shared.frontmostApplication?.processIdentifier
         }
-        if let targetApp = await axInspector.resolveExternalApp(at: quartzPoint, geometry: geometry),
-            targetApp.processIdentifier != getpid()
+        if let targetApp = axInspector.resolveExternalApp(at: quartzPoint, geometry: geometry),
+            targetApp.processIdentifier != getpid(),
+            frontPID != targetApp.processIdentifier
         {
-            if frontPID != targetApp.processIdentifier {
+            let focusedViaWindow = axInspector.focusOnScreenPrimaryWindow(
+                of: targetApp,
+                at: quartzPoint,
+                geometry: geometry
+            )
+            if !focusedViaWindow {
                 await yieldAndActivate(targetApp)
-                try? await Task.sleep(for: .milliseconds(65))
             }
-        } else if frontPID == getpid(),
-            let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
-        {
-            await yieldAndActivate(finder)
-            try? await Task.sleep(for: .milliseconds(45))
+            await waitUntilFrontmost(targetPID: targetApp.processIdentifier, maxWaitMs: 65)
+            let verifiedFront = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier
+            }
+            if !verifiedFront {
+                await yieldAndActivate(targetApp)
+                await waitUntilFrontmost(targetPID: targetApp.processIdentifier, maxWaitMs: 65)
+            }
         }
     }
 
@@ -464,18 +684,32 @@ actor DesktopActuator {
             defocus()
             return NSWorkspace.shared.frontmostApplication?.processIdentifier
         }
-        if let targetApp = await axInspector.resolveTargetApp(geometry: geometry),
-            targetApp.processIdentifier != getpid()
+        if let targetApp = axInspector.resolveTargetApp(geometry: geometry),
+            targetApp.processIdentifier != getpid(),
+            frontPID != targetApp.processIdentifier
         {
-            if frontPID != targetApp.processIdentifier {
+            let focusedViaWindow = axInspector.focusOnScreenPrimaryWindow(
+                of: targetApp,
+                at: nil,
+                geometry: geometry
+            )
+            if !focusedViaWindow {
                 await yieldAndActivate(targetApp)
-                try? await Task.sleep(for: .milliseconds(75))
             }
-        } else if frontPID == getpid(),
-            let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
-        {
-            await yieldAndActivate(finder)
-            try? await Task.sleep(for: .milliseconds(45))
+            await waitUntilFrontmost(targetPID: targetApp.processIdentifier, maxWaitMs: 75)
+            let verifiedFront = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier
+            }
+            if !verifiedFront {
+                if let bundleURL = targetApp.bundleURL {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = true
+                    _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg)
+                } else {
+                    await yieldAndActivate(targetApp)
+                }
+                await waitUntilFrontmost(targetPID: targetApp.processIdentifier, maxWaitMs: 90)
+            }
         }
     }
 
@@ -487,11 +721,15 @@ actor DesktopActuator {
         uiContext: UIContextSnapshot?
     ) async throws -> CGPoint {
         if let ref {
-            if let resolved = await axInspector.resolveCenter(forRef: ref, geometry: geometry) {
+            if let resolved = axInspector.resolveCenter(
+                forRef: ref,
+                observationID: uiContext?.observationID,
+                geometry: geometry
+            ) {
                 return clampToPrimary(resolved.point, geometry: geometry)
             }
             if let el = uiContext?.element(forRef: ref) {
-                return clampToPrimary(geometry.toQuartz(el.box.center), geometry: geometry)
+                return clampToPrimary(geometry.toQuartz(el.activationPoint), geometry: geometry)
             }
         }
         if let x, let y {
@@ -535,9 +773,22 @@ actor DesktopActuator {
         let clampedDest = clampToPrimary(destination, geometry: geometry)
         let start = currentMouseQuartzLocation(in: geometry)
         let dist = hypot(clampedDest.x - start.x, clampedDest.y - start.y)
-        let steps = min(8, max(1, Int(dist / 90.0)))
         let src = makeTaggedEventSource()
         let cb = showPointerCallback
+
+        // Fast path: if SSE `Pointer Pre-Glide` already placed the cursor onto `clampedDest` (dist <= 4pt),
+        // confirm position with 0ms sleep!
+        if dist <= 4.0 {
+            guard await gate.awaitReady(ticket) else { throw CancellationError() }
+            if let moveEvent = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: clampedDest, mouseButton: .left) {
+                notifySyntheticPointer(clampedDest)
+                stampAndPost(moveEvent)
+            }
+            await MainActor.run { cb(clampedDest, geometry, false) }
+            return
+        }
+
+        let steps = min(4, max(1, Int(dist / 170.0)))
 
         for i in 1...steps {
             guard await gate.awaitReady(ticket) else { throw CancellationError() }
@@ -558,7 +809,7 @@ actor DesktopActuator {
                 await MainActor.run { cb(pt, geometry, false) }
             }
             if steps > 1 {
-                try await Task.sleep(for: .milliseconds(7))
+                try await Task.sleep(for: .milliseconds(4))
             }
         }
     }
@@ -720,16 +971,62 @@ actor DesktopActuator {
         }
     }
 
-    /// Universal IME-agnostic text insertion via transactional system pasteboard (`⌘V`):
-    /// 1. Snapshots all multi-type `NSPasteboardItem` payloads currently on the user's clipboard.
-    /// 2. Writes `text` with standard `org.nspasteboard.TransientType` / `AutoGeneratedType` markers so clipboard managers ignore it.
-    /// 3. Dispatches `⌘V` (bypasses CJK/Pinyin/dead-key IME pre-edit buffers across all native, web, Electron, and terminal apps).
-    /// 4. Restores the user's exact prior clipboard items once the target app has consumed the paste.
+    /// Tier-2 Direct Hardware UTF-16 Unicode Character Stream (`keyboardSetUnicodeString`):
+    /// - Never touches `NSPasteboard.general` (zero clipboard pollution, zero restore races!).
+    /// - Commits Unicode text directly through macOS `NSTextInputClient` / Chromium / Electron without entering Pinyin IME pre-edit!
+    /// - Never triggers `⌘V` file/node paste if an app container is focused!
+    private func typeUnicodeCharactersDirectly(
+        _ text: String,
+        ticket: ActionGate.Ticket,
+        gate: ActionGate
+    ) async throws {
+        guard await gate.awaitReady(ticket) else { throw CancellationError() }
+        let utf16Units = Array(text.utf16)
+        guard !utf16Units.isEmpty else { return }
+
+        let src = makeTaggedEventSource()
+        var idx = 0
+        let maxChunkSize = 16
+
+        while idx < utf16Units.count {
+            guard gate.isValid(ticket), !Task.isCancelled else { throw CancellationError() }
+            var end = min(utf16Units.count, idx + maxChunkSize)
+            // Never split a UTF-16 surrogate pair (`0xD800...0xDBFF` high surrogate followed by `0xDC00...0xDFFF` low surrogate) across chunks!
+            if end < utf16Units.count && (0xD800...0xDBFF).contains(utf16Units[end - 1]) {
+                end -= 1
+            }
+            var chunk = Array(utf16Units[idx..<end])
+            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
+            else {
+                throw PlumeError("无法创建 Unicode 字符输入事件。")
+            }
+            down.flags = []
+            up.flags = []
+            down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            stampAndPost(down)
+            usleep(3_000)
+            stampAndPost(up)
+            idx = end
+            if idx < utf16Units.count {
+                try await Task.sleep(for: .milliseconds(6))
+            }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+
+    /// Tier-3 Serialized Transactional Pasteboard (`⌘V`) for multi-line code blocks or long payloads (> 160 UTF-16 units):
+    /// Awaits any prior clipboard restore before snapshotting `NSPasteboard.general`, eliminating back-to-back clipboard races.
     private func pasteTextPreservingClipboard(
         _ text: String,
         ticket: ActionGate.Ticket,
         gate: ActionGate
     ) async throws {
+        if let pendingRestore = activeClipboardRestoreTask {
+            await pendingRestore.value
+            activeClipboardRestoreTask = nil
+        }
         guard await gate.awaitReady(ticket) else { throw CancellationError() }
 
         let savedSnapshotAndCount: (items: [[(String, Data)]], changeCount: Int) = await MainActor.run {
@@ -759,8 +1056,8 @@ actor DesktopActuator {
         defer {
             let snapshotToRestore = savedSnapshotAndCount.items
             let expectedCount = savedSnapshotAndCount.changeCount
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(120))
+            activeClipboardRestoreTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(130))
                 let pb = NSPasteboard.general
                 guard pb.changeCount == expectedCount else { return }
                 pb.clearContents()
@@ -795,7 +1092,9 @@ actor DesktopActuator {
         down.flags = flags
         up.flags = flags
         stampAndPost(down)
-        usleep(16_000)
+        // Hold plain keys (arrows/space/WASD/Esc) for 36ms (> 2 ticks of a 60fps `requestAnimationFrame` canvas game loop);
+        // modified OS shortcuts (`⌘T`, `⌘C`, `⌘S`) trigger synchronously on keyDown (`6ms`).
+        usleep(modifiers.isEmpty ? 36_000 : 6_000)
         stampAndPost(up)
     }
 

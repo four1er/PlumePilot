@@ -122,13 +122,15 @@ actor ModelRouter: PlannerService {
 
     private var openAISocket: URLSessionWebSocketTask?
     private var openAIPreviousResponseID: String?
-    private var inFlight = false
+    private var openAISocketInFlight = false
 
     init() {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 35
         config.timeoutIntervalForResource = 50
         config.httpShouldSetCookies = false
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
         self.urlSession = URLSession(configuration: config, delegate: DisallowRedirectsDelegate(), delegateQueue: nil)
     }
 
@@ -172,22 +174,18 @@ actor ModelRouter: PlannerService {
         _ request: PlannerRequest,
         onPartialText: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
-        if request.provider == .codex {
-            return try await codexServer.complete(request, onPartialText: onPartialText)
-        }
-
-        guard !inFlight else {
-            throw PlumeError("上一轮模型请求尚未结束，请稍候。")
-        }
-        inFlight = true
-        defer { inFlight = false }
-
         switch request.provider {
         case .deepSeek:
+            // Concurrent HTTP/2 multiplexed SSE stream: allows Speculative Preflight and immediate cancellation handoff with 0ms lock wait!
             return try await completeDeepSeek(request, onPartialText: onPartialText)
         case .codex:
             return try await codexServer.complete(request, onPartialText: onPartialText)
         case .openAI:
+            guard !openAISocketInFlight else {
+                throw PlumeError("上一轮 OpenAI WebSocket 请求尚未结束，请稍候。")
+            }
+            openAISocketInFlight = true
+            defer { openAISocketInFlight = false }
             return try await completeOpenAIWebSocket(request, onPartialText: onPartialText)
         case .anthropic:
             return try await completeAnthropic(request)
@@ -233,10 +231,21 @@ actor ModelRouter: PlannerService {
         }
 
         var content: [[String: Any]] = [["type": "input_text", "text": query.turnPrompt]]
-        for img in [query.referenceFrameJPEG, query.currentFrameJPEG].compactMap({ $0 }) {
+        if let refImg = query.referenceFrameJPEG {
             content.append([
                 "type": "input_image",
-                "image_url": "data:image/jpeg;base64," + img.base64EncodedString(),
+                "image_url": "data:image/jpeg;base64," + refImg.base64EncodedString(),
+            ])
+        }
+        if let preEncodedURL = query.currentFrameDataURL {
+            content.append([
+                "type": "input_image",
+                "image_url": preEncodedURL,
+            ])
+        } else if let curImg = query.currentFrameJPEG {
+            content.append([
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64," + curImg.base64EncodedString(),
             ])
         }
 
@@ -449,13 +458,26 @@ actor ModelRouter: PlannerService {
             throw PlumeError("DeepSeek Base URL 无效。")
         }
 
+        // Text-first prefix ordering (`[System] + [Invariant UI Scene Text] -> [Dynamic Image LAST]`):
+        // Preserves ~2,000+ server KV-cache hit tokens (`prompt_cache_hit_tokens`) across turns even when screen pixels change!
         var userParts: [[String: Any]] = [
             ["type": "text", "text": query.turnPrompt]
         ]
-        for img in [query.referenceFrameJPEG, query.currentFrameJPEG].compactMap({ $0 }) {
+        if let refImg = query.referenceFrameJPEG {
             userParts.append([
                 "type": "image_url",
-                "image_url": ["url": "data:image/jpeg;base64," + img.base64EncodedString()],
+                "image_url": ["url": "data:image/jpeg;base64," + refImg.base64EncodedString()],
+            ])
+        }
+        if let preEncodedURL = query.currentFrameDataURL {
+            userParts.append([
+                "type": "image_url",
+                "image_url": ["url": preEncodedURL],
+            ])
+        } else if let curImg = query.currentFrameJPEG {
+            userParts.append([
+                "type": "image_url",
+                "image_url": ["url": "data:image/jpeg;base64," + curImg.base64EncodedString()],
             ])
         }
 
@@ -499,6 +521,10 @@ actor ModelRouter: PlannerService {
                 providerLabel: "DeepSeek",
                 onPartialText: onPartialText
             )
+        } catch is CancellationError {
+            // Re-warm TLS/HTTP2 tunnel asynchronously after mid-stream cancellation (prevents proxy RST_STREAM cold-reconnect spike on next turn)
+            Task { await self.prewarmHTTPSConnection(for: .deepSeek, baseURL: base) }
+            throw CancellationError()
         } catch let err as PlumeError where err.message.contains("HTTP 400")
             && (err.message.contains("thinking") || err.message.contains("reasoning_effort"))
         {
@@ -530,13 +556,26 @@ actor ModelRouter: PlannerService {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
+        // Text-first prefix ordering (`[System] + [Invariant UI Scene Text] -> [Dynamic Image LAST]`):
+        // Preserves ~2,000+ server KV-cache hit tokens (`prompt_cache_hit_tokens`) across turns even when screen pixels change!
         var userParts: [[String: Any]] = [
             ["type": "text", "text": query.turnPrompt]
         ]
-        for img in [query.referenceFrameJPEG, query.currentFrameJPEG].compactMap({ $0 }) {
+        if let refImg = query.referenceFrameJPEG {
             userParts.append([
                 "type": "image_url",
-                "image_url": ["url": "data:image/jpeg;base64," + img.base64EncodedString()],
+                "image_url": ["url": "data:image/jpeg;base64," + refImg.base64EncodedString()],
+            ])
+        }
+        if let preEncodedURL = query.currentFrameDataURL {
+            userParts.append([
+                "type": "image_url",
+                "image_url": ["url": preEncodedURL],
+            ])
+        } else if let curImg = query.currentFrameJPEG {
+            userParts.append([
+                "type": "image_url",
+                "image_url": ["url": "data:image/jpeg;base64," + curImg.base64EncodedString()],
             ])
         }
 

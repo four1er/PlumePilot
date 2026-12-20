@@ -9,15 +9,32 @@ struct PendingGuardrail: Sendable {
     let remainingSteps: [AgentStep]
     let planStatusAfterBatch: PlanStatus
     let reason: String
+    let narration: String
     let ticket: ActionGate.Ticket
     let geometry: CaptureGeometry
     let uiContext: UIContextSnapshot?
     let highlightBox: OverlayAnnotation?
 }
 
-/// Coordinates continuous Primary Display observation, Two-Stage streaming voice input,
-/// persistent model planning, high-stakes safety guardrails, Canopy visual overlays,
-/// Main-Screen actuation, and full-pipeline millisecond debug tracing.
+private struct StreamedStepOutcome: Sendable {
+    let step: AgentStep
+    let receipt: String
+    let actuatedPoint: NormalizedPoint?
+    let durationMs: Double
+    let preStepTopology: WindowTopologyFingerprint?
+}
+
+private enum UtteranceArbitrationMode {
+    case undecided
+    case preempting
+    case appendingInParallel
+}
+
+/// Thin `@MainActor` Session & Subsystem Bridge (`v0.8`):
+/// - Delegates turn lifecycle, generation fencing, FIFO follow-up queueing, and anti-oscillation loop breaking
+///   to the pure value-type `TurnStateMachine` & `GoalLedger` (`PlumeCore`).
+/// - Delegates speculative preflight & intra-utterance co-speech clause pipelining to `DuplexVoiceCoordinator`.
+/// - Enforces intra-batch `WindowTopologyFingerprint` modal/window mutation fencing and spatial `SafetyPolicy`.
 @MainActor
 final class SessionController: ObservableObject {
     // MARK: - Published HUD State
@@ -30,6 +47,9 @@ final class SessionController: ObservableObject {
     @Published var reasoningEffort: ReasoningEffort = .none
     @Published var executionMode: ExecutionMode = .copilot
     @Published var englishSpeech = false
+    @Published var voiceProcessingAEC = false
+    @Published var speculativeFullDuplex = false
+    @Published var pendingFullDuplexPrompt = false
     @Published private(set) var maxTurnsPerInstruction: Int
 
     @Published var useScreen = true
@@ -49,11 +69,12 @@ final class SessionController: ObservableObject {
 
     let debugTrace = DebugTraceStore()
 
-    // MARK: - Subsystems
+    // MARK: - Subsystems & Deterministic State Machine
 
     private let defaults: UserDefaults
     private let planner: any PlannerService
     private let axInspector = AXInspector()
+    private lazy var worldStateCache = WorldStateCache(axInspector: axInspector)
     private let arbiterBox = Latest<InputArbiter>()
     let canopy = CanopyOverlay()
     let gate = ActionGate()
@@ -74,6 +95,16 @@ final class SessionController: ObservableObject {
         )
     }()
 
+    private lazy var duplexCoordinator = DuplexVoiceCoordinator(
+        planner: planner,
+        actuator: actuator,
+        worldStateCache: worldStateCache,
+        gate: gate,
+        debugTrace: debugTrace
+    )
+
+    private var stateMachine = TurnStateMachine()
+
     private var inputArbiter: InputArbiter?
     private var screenStream: PrimaryScreenStream?
     private var screenTask: Task<Void, Never>?
@@ -92,25 +123,18 @@ final class SessionController: ObservableObject {
     private var timeline = ConversationTimeline()
     private var latestFrame: LiveScreenFrame?
     private var referenceFrame: LiveScreenFrame?
-    private var prewarmedContext: (snapshot: UIContextSnapshot?, durationMs: Double)?
-    private var currentInstructionText = ""
     private var pendingSpeechTimings: (speechMs: Double, endpointMs: Double)?
     private var activeTraceID: UUID?
-    private var turnsUsedForInstruction = 0
-    private var turnGeneration: UInt64 = 0
-    private var awaitingScreenChange = false
     private var postActionWakeContinuation: CheckedContinuation<Void, Never>?
-    private var lastBatchSteps: [AgentStep] = []
-    private var recentExecutedBatches: [[AgentStep]] = []
+    private var postActionWakeBaselineSignature: LumaSignature?
+    private let awaitingPostActionLumaFlag = Latest<Bool>(false)
+    private let activeStreamedStepCanceller = Latest<@Sendable () -> Void>()
     private var preBatchSignature: LumaSignature?
-    private var consecutiveNoEffectRepeats = 0
-    private var consecutiveStepFailures = 0
-    private var completedNoOpVerifyCount = 0
+    private var preBatchWatermark: FrameWatermark?
+    private var goalInitialFullScreen: Bool?
+    private var hasLoggedFirstFrame = false
     private var lastActuatedPoint: NormalizedPoint?
-    private var lastNativeAXElementCount = 99
-    private var lastKnownWindowBox: NormalizedRect?
-    private var lastSpokenInstructionAt: ContinuousClock.Instant?
-    private var interruptedWorkOnCurrentBargeIn = false
+    private var utteranceArbitrationMode: UtteranceArbitrationMode = .undecided
 
     var onHUDFrameProvider: (() -> CGRect)?
     var onDefocusHUD: (() -> Void)?
@@ -119,6 +143,40 @@ final class SessionController: ObservableObject {
     private func setActuationPassthrough(_ active: Bool) {
         inputArbiter?.setActivelyInjecting(active)
         onSetHUDClickThrough?(active)
+    }
+
+    private var hasInterruptibleWork: Bool {
+        stateMachine.phase.isActivelyWorking
+            || stateMachine.phase.isAwaitingVisualChange
+            || pendingGuardrail != nil
+            || duplexCoordinator.hasActiveCoSpeechOrCommitted
+    }
+
+    private func syncPhaseToPublishedUI() {
+        let working = stateMachine.phase.isActivelyWorking
+        if isWorking != working {
+            isWorking = working
+        }
+    }
+
+    private func makeDuplexEnv() -> DuplexVoiceCoordinator.ExecutionEnv {
+        let geo = PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
+        let hudNorm = (onHUDFrameProvider?()).flatMap { geo.toNormalized($0) }
+        return DuplexVoiceCoordinator.ExecutionEnv(
+            useScreen: useScreen,
+            geometry: geo,
+            hudNormRect: hudNorm,
+            screenStream: screenStream,
+            fallbackFrame: latestFrame,
+            lastActuatedPoint: lastActuatedPoint,
+            provider: provider,
+            modelName: modelName,
+            effort: reasoningEffort,
+            customBaseURL: customBaseURL,
+            executionMode: executionMode,
+            timeline: timeline,
+            activeTaskThread: stateMachine.ledger.thread
+        )
     }
 
     init(
@@ -133,13 +191,14 @@ final class SessionController: ObservableObject {
         self.reasoningEffort = ReasoningEffort(rawValue: defaults.string(forKey: "reasoningEffort") ?? "") ?? initialProvider.defaultEffort
         self.executionMode = ExecutionMode(rawValue: defaults.string(forKey: "executionMode") ?? "") ?? .copilot
         self.englishSpeech = defaults.bool(forKey: "englishSpeech")
+        self.voiceProcessingAEC = defaults.bool(forKey: "voiceProcessingAEC")
+        self.speculativeFullDuplex = (defaults.object(forKey: "fullDuplexExperimental") as? Bool) ?? false
         self.modelName = defaults.string(forKey: "model." + self.provider.id) ?? self.provider.suggestedModel
         self.customBaseURL = defaults.string(forKey: "baseURL." + self.provider.id) ?? self.provider.defaultBaseURL
 
         let inspector = self.axInspector
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
-            let pid = front.processIdentifier
-            Task { await inspector.recordExternalFrontApp(pid: pid) }
+            inspector.recordExternalFrontApp(pid: front.processIdentifier)
         }
         self.appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -151,9 +210,34 @@ final class SessionController: ObservableObject {
             else { return }
             let pid = app.processIdentifier
             let name = app.localizedName ?? "主屏应用"
-            Task { await inspector.recordExternalFrontApp(pid: pid) }
             Task { @MainActor [weak self] in
-                self?.frontmostAppName = name
+                guard let self else { return }
+                let geo = PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
+                // Strict Primary-Display Isolation: ignore focus switches onto Secondary-Monitor apps
+                // so clicking an IDE/chat window on Monitor 2/3 never hijacks Primary-Display observation or hotkeys!
+                guard inspector.appHasOnScreenPrimaryWindow(pid: pid, geometry: geo) else {
+                    return
+                }
+                inspector.recordExternalFrontApp(pid: pid)
+                self.frontmostAppName = name
+                if self.isSessionActive && self.useScreen {
+                    let cache = self.worldStateCache
+                    let stream = self.screenStream
+                    let fallback = self.latestFrame
+                    let hudNorm = (self.onHUDFrameProvider?()).flatMap { geo.toNormalized($0) }
+                    let lastPt = self.lastActuatedPoint
+                    Task {
+                        await cache.bumpMutationEpoch()
+                        await cache.scheduleBackgroundRefresh(
+                            stream: stream,
+                            fallbackFrame: fallback,
+                            geometry: geo,
+                            hudNormRect: hudNorm,
+                            lastPointerPoint: lastPt,
+                            debounceMs: 45
+                        )
+                    }
+                }
             }
         }
     }
@@ -166,6 +250,46 @@ final class SessionController: ObservableObject {
         defaults.string(forKey: "baseURL." + p.id) ?? p.defaultBaseURL
     }
 
+    func requestSetFullDuplex(_ enabled: Bool) {
+        if enabled {
+            guard !speculativeFullDuplex else { return }
+            pendingFullDuplexPrompt = true
+        } else {
+            pendingFullDuplexPrompt = false
+            applyFullDuplexMode(false)
+        }
+    }
+
+    func confirmEnableFullDuplex() {
+        pendingFullDuplexPrompt = false
+        applyFullDuplexMode(true)
+    }
+
+    func cancelEnableFullDuplex() {
+        pendingFullDuplexPrompt = false
+    }
+
+    private func applyFullDuplexMode(_ enabled: Bool) {
+        guard speculativeFullDuplex != enabled else { return }
+        speculativeFullDuplex = enabled
+        defaults.set(enabled, forKey: "fullDuplexExperimental")
+        if !enabled {
+            duplexCoordinator.resetAll()
+        }
+        debugTrace.logEvent(
+            "VOICE_MODE",
+            enabled ? "手动切换至全双工（实验模式）" : "切换至默认非全双工稳态模式"
+        )
+        statusMessage = enabled
+            ? "已切换至全双工（实验模式）：当前句中停顿断句与并听抢跑仍有一些问题待完善，建议按需体验或随时切回非全双工。"
+            : "已切换至非全双工模式（默认）：完整说完一句话再执行，执行途中仍支持随时开口打断。"
+        if isSessionActive && isVoiceEnabled {
+            stopVoicePipeline()
+            isVoiceEnabled = true
+            startVoicePipeline(token: sessionToken)
+        }
+    }
+
     func savePreferences(
         provider p: ProviderKind,
         model: String,
@@ -175,6 +299,8 @@ final class SessionController: ObservableObject {
         apiKey: String,
         removeKey: Bool,
         english: Bool,
+        voiceProcessingAEC: Bool = false,
+        speculativeFullDuplex: Bool = false,
         maxTurns: Int
     ) throws {
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -197,6 +323,9 @@ final class SessionController: ObservableObject {
         self.reasoningEffort = effort
         self.executionMode = mode
         self.englishSpeech = english
+        self.voiceProcessingAEC = voiceProcessingAEC
+        self.speculativeFullDuplex = speculativeFullDuplex
+        self.pendingFullDuplexPrompt = false
         self.maxTurnsPerInstruction = maxTurns
 
         defaults.set(p.id, forKey: "provider")
@@ -205,8 +334,11 @@ final class SessionController: ObservableObject {
         defaults.set(effort.rawValue, forKey: "reasoningEffort")
         defaults.set(mode.rawValue, forKey: "executionMode")
         defaults.set(english, forKey: "englishSpeech")
+        defaults.set(voiceProcessingAEC, forKey: "voiceProcessingAEC")
+        defaults.set(speculativeFullDuplex, forKey: "fullDuplexExperimental")
         defaults.set(maxTurns, forKey: "maxTurnsPerInstruction")
-        statusMessage = "已保存设置 · 当前使用 \(p.rawValue) (\(resolvedModel))"
+        let duplexNote = speculativeFullDuplex ? " · 全双工实验模式已开启（注意仍有部分断句/并听问题待完善）" : " · 默认非全双工稳态模式"
+        statusMessage = "已保存设置 · 当前使用 \(p.rawValue) (\(resolvedModel))\(duplexNote)"
     }
 
     // MARK: - Session Lifecycle
@@ -222,27 +354,30 @@ final class SessionController: ObservableObject {
         sessionToken = token
         isSessionActive = true
         isVoiceEnabled = withVoice
-        // Auto-compact into top-center capsule when starting voice co-pilot; keep text drawer open only if starting text-only with empty draft
         isHUDTextExpanded = !withVoice && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         observedFrameCount = 0
+        hasLoggedFirstFrame = false
+        goalInitialFullScreen = nil
+        pendingFullDuplexPrompt = false
         latestFrame = nil
         referenceFrame = nil
-        prewarmedContext = nil
         timeline.clear()
-        lastBatchSteps = []
-        recentExecutedBatches = []
+        stateMachine.resetAll()
+        syncPhaseToPublishedUI()
         preBatchSignature = nil
-        consecutiveNoEffectRepeats = 0
-        consecutiveStepFailures = 0
-        completedNoOpVerifyCount = 0
+        preBatchWatermark = nil
         lastActuatedPoint = nil
-        lastSpokenInstructionAt = nil
+        duplexCoordinator.resetAll()
+        let cache = worldStateCache
+        Task { await cache.reset() }
         lastActionReceipt = ""
         heardTranscript = ""
         Stage.record(.sessionStarted)
-        debugTrace.logEvent("SESSION", "会话启动 (voice=\(withVoice), screen=\(useScreen), model=\(modelName))")
+        debugTrace.logEvent(
+            "SESSION",
+            "会话启动 (voice=\(withVoice), fullDuplex=\(speculativeFullDuplex), screen=\(useScreen), model=\(modelName))"
+        )
 
-        // 1. Setup InputArbiter
         let arbiter = InputArbiter(
             gate: gate,
             onDoubleEscStop: { [weak self] in
@@ -266,7 +401,6 @@ final class SessionController: ObservableObject {
         self.inputArbiter = arbiter
         self.arbiterBox.replace(arbiter)
 
-        // 2. Warmup persistent model backend + Apple Neural Engine Vision graph in parallel
         Task.detached(priority: .utility) {
             VisionPerception.warmUp()
         }
@@ -287,13 +421,11 @@ final class SessionController: ObservableObject {
             }
         }
 
-        // 3. Start continuous Primary Display observation
         if useScreen {
             canopy.setBannerState(.activeListening)
             startScreenObservation(token: token)
         }
 
-        // 4. Start continuous streaming voice or enter text-ready state
         if withVoice {
             onDefocusHUD?()
             startVoicePipeline(token: token)
@@ -316,7 +448,10 @@ final class SessionController: ObservableObject {
         sessionToken = UUID()
         isSessionActive = false
         isHUDTextExpanded = false
-        cancelActiveTurnAndActions(recordInTimeline: false, reason: reason)
+        pendingFullDuplexPrompt = false
+        hasLoggedFirstFrame = false
+        goalInitialFullScreen = nil
+        cancelActiveTurnAndActions(recordInTimeline: false, clearQueue: true, reason: reason)
         stopVoicePipeline()
         stopScreenObservation()
         inputArbiter?.stop()
@@ -325,10 +460,14 @@ final class SessionController: ObservableObject {
         onSetHUDClickThrough?(false)
         canopy.hideAll()
         timeline.clear()
+        stateMachine.resetAll()
+        syncPhaseToPublishedUI()
         heardTranscript = ""
         lastActionReceipt = ""
         lastActuatedPoint = nil
-        completedNoOpVerifyCount = 0
+        duplexCoordinator.resetAll()
+        let cache = worldStateCache
+        Task { await cache.reset() }
         debugTrace.warmupState = "已断开"
         debugTrace.liveVoiceState = "关闭"
         statusMessage = reason
@@ -357,6 +496,24 @@ final class SessionController: ObservableObject {
     private func startScreenObservation(token: UUID) {
         let initialGeo = PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
         let stream = PrimaryScreenStream(initialGeometry: initialGeo)
+        let waitFlag = awaitingPostActionLumaFlag
+        stream.setRawLumaObserver { [weak self] rawSig in
+            guard waitFlag.load() == true else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.isSessionActive, self.sessionToken == token,
+                    let waiter = self.postActionWakeContinuation
+                else { return }
+                let shouldWake = self.postActionWakeBaselineSignature.map {
+                    rawSig.diff(from: $0).hasAnyLocalizedFeedback
+                } ?? true
+                if shouldWake {
+                    waitFlag.replace(false)
+                    self.postActionWakeBaselineSignature = nil
+                    self.postActionWakeContinuation = nil
+                    waiter.resume()
+                }
+            }
+        }
         self.screenStream = stream
 
         screenTask = Task { [weak self] in
@@ -394,43 +551,68 @@ final class SessionController: ObservableObject {
         }
         latestFrame = frame
         observedFrameCount = frame.id
-        recordFrameTelemetry(frame, source: "帧差推送")
+        recordFrameTelemetry(frame, encodedBytes: nil)
 
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != getpid() {
             frontmostAppName = front.localizedName ?? "主屏应用"
         }
 
         if let waiter = postActionWakeContinuation {
-            postActionWakeContinuation = nil
-            waiter.resume()
+            let shouldWake: Bool
+            if let base = postActionWakeBaselineSignature {
+                shouldWake = frame.signature.diff(from: base).hasAnyLocalizedFeedback
+            } else {
+                shouldWake = true
+            }
+            if shouldWake {
+                awaitingPostActionLumaFlag.replace(false)
+                postActionWakeBaselineSignature = nil
+                postActionWakeContinuation = nil
+                waiter.resume()
+            }
         }
 
-        if awaitingScreenChange && !isWorking && pendingGuardrail == nil {
-            awaitingScreenChange = false
-            waitFallbackTask?.cancel()
-            waitFallbackTask = nil
-            scheduleDecisionTurn(trigger: "画面变化唤醒 (waiting)")
+        if isSessionActive && useScreen && !stateMachine.phase.isActivelyWorking {
+            triggerBackgroundWorldRefresh(debounceMs: 55)
+        }
+
+        if case .awaitingVisualChange(_, let watermark) = stateMachine.phase, pendingGuardrail == nil {
+            let shouldWake = watermark.map {
+                $0.hasMaterialChangeOccurred(latestFrameID: frame.id, latestSignature: frame.signature)
+            } ?? true
+            if shouldWake {
+                waitFallbackTask?.cancel()
+                waitFallbackTask = nil
+                let gen = stateMachine.beginContinuationTurn()
+                syncPhaseToPublishedUI()
+                scheduleDecisionTurn(generation: gen, trigger: "画面变化唤醒 (waiting)")
+            }
         }
     }
 
-    private func recordFrameTelemetry(_ frame: LiveScreenFrame, source: String) {
+    private func recordFrameTelemetry(_ frame: LiveScreenFrame, encodedBytes: Int?) {
         debugTrace.liveFrameID = frame.id
         debugTrace.liveFrameResolution = "\(frame.pixelWidth)×\(frame.pixelHeight)"
-        debugTrace.liveFrameKB = Double(frame.jpeg.count) / 1024.0
+        if let encodedBytes {
+            debugTrace.liveFrameKB = Double(encodedBytes) / 1024.0
+        } else if debugTrace.liveFrameKB == 0 {
+            debugTrace.liveFrameKB = Double(frame.pixelWidth * frame.pixelHeight) / 6144.0
+        }
         debugTrace.liveFrameEncodeMs = frame.encodeMs
         if let diff = frame.diffMetrics {
             debugTrace.liveLumaMeanDelta = diff.meanDelta
             debugTrace.liveLumaActiveRatio = diff.activeCellRatio
         }
-        if frame.id == 1 {
+        if !hasLoggedFirstFrame {
+            hasLoggedFirstFrame = true
             debugTrace.logEvent(
                 "SCREEN",
-                String(format: "首帧就绪 (%@, %.1f KB, 编码 %.1f ms)", debugTrace.liveFrameResolution, debugTrace.liveFrameKB, frame.encodeMs)
+                String(format: "首帧就绪 (%@, 采集提取 %.1f ms)", debugTrace.liveFrameResolution, frame.encodeMs)
             )
         }
     }
 
-    // MARK: - Continuous Voice Pipeline & Two-Stage Barge-In
+    // MARK: - Continuous Voice Pipeline & Full-Duplex Arbitration
 
     private func startVoicePipeline(token: UUID) {
         Stage.record(.voiceRequested)
@@ -440,10 +622,19 @@ final class SessionController: ObservableObject {
         statusMessage = "正在启动持续语音监听…"
         let localGate = gate
         let useEnglish = englishSpeech
+        let useFullDuplex = speculativeFullDuplex
+        let useAEC = voiceProcessingAEC
+        let vocabBus = worldStateCache.sceneVocabulary
 
         voiceTask = Task { [weak self] in
             do {
-                try await VoiceStream.runMicrophone(english: useEnglish, gate: localGate) { [weak self] event in
+                try await VoiceStream.runMicrophone(
+                    english: useEnglish,
+                    fullDuplex: useFullDuplex,
+                    voiceProcessingAEC: useAEC,
+                    gate: localGate,
+                    sceneVocabulary: vocabBus
+                ) { [weak self] event in
                     guard let self, self.isSessionActive, self.sessionToken == token, self.voiceToken == vToken else {
                         return
                     }
@@ -504,9 +695,11 @@ final class SessionController: ObservableObject {
 
         case .ready:
             isVoiceListening = true
-            debugTrace.liveVoiceState = "持续聆听"
-            debugTrace.logEvent("VOICE", "本机流式语音识别就绪")
-            statusMessage = "持续聆听中 · 直接说出任务，执行途中也可随时开口打断或纠正。"
+            debugTrace.liveVoiceState = speculativeFullDuplex ? "持续聆听 (全双工实验)" : "持续聆听 (非全双工)"
+            debugTrace.logEvent("VOICE", "本机流式语音识别就绪 (fullDuplex=\(speculativeFullDuplex))")
+            statusMessage = speculativeFullDuplex
+                ? "全双工实验聆听中 · 注意全双工仍有一些断句与并听问题待完善。"
+                : "持续聆听中（非全双工）· 完整说完一句话后自动执行，执行途中也可随时开口打断。"
             if !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 submitTextDraft()
             }
@@ -520,44 +713,84 @@ final class SessionController: ObservableObject {
 
         case .speechFreezeStarted(let id):
             activeUtteranceID = id
-            speechFrozen = true
-            debugTrace.liveVoiceState = "阶段1: 起音冻结 (Freeze)"
-            debugTrace.logEvent("VOICE", "检测到起音 (~45ms)，本地执行门控已冻结")
-            if isWorking {
-                statusBeforeFreeze = statusMessage
-                statusMessage = "检测到声音，暂停动作等待听清…"
+            utteranceArbitrationMode = .undecided
+            duplexCoordinator.resetOnSpeechOnset()
+            if !speculativeFullDuplex && hasInterruptibleWork {
+                if statusBeforeFreeze == nil {
+                    statusBeforeFreeze = statusMessage
+                }
+                speechFrozen = true
+                gate.setFrozen(true)
+                debugTrace.liveVoiceState = "检测到发声 (门控暂冻)"
+            } else {
+                speechFrozen = false
+                gate.setFrozen(false)
+                if stateMachine.phase.isActivelyWorking {
+                    debugTrace.liveVoiceState = speculativeFullDuplex ? "全双工并听 (待仲裁)" : "正在聆听"
+                } else {
+                    debugTrace.liveVoiceState = "正在聆听 (预热画面中)"
+                }
             }
+            triggerBackgroundWorldRefresh(debounceMs: 0)
 
         case .transientNoiseIgnored(let id):
             guard activeUtteranceID == id else { return }
             activeUtteranceID = nil
+            utteranceArbitrationMode = .undecided
             speechFrozen = false
-            debugTrace.liveVoiceState = "持续聆听"
-            debugTrace.logEvent("VOICE", "短促杂音无识别字词，自动解冻恢复")
-            if let prev = statusBeforeFreeze, isWorking {
+            gate.setFrozen(false)
+            duplexCoordinator.cancelSpeculativePreflight()
+            debugTrace.liveVoiceState = speculativeFullDuplex ? "持续聆听 (全双工实验)" : "持续聆听 (非全双工)"
+            debugTrace.logEvent("VOICE", "短促杂音无识别人声，自动忽略并解冻")
+            if let prev = statusBeforeFreeze, stateMachine.phase.isActivelyWorking {
                 statusMessage = prev
             }
             statusBeforeFreeze = nil
 
         case .bargeInConfirmed(let id):
             activeUtteranceID = id
-            speechFrozen = false
-            statusBeforeFreeze = nil
-            debugTrace.liveVoiceState = "阶段2: 正在说话 (Barge-In)"
-            debugTrace.logEvent("VOICE", "确认人声输入，触发抢占与画面/AX 预采样")
-            if isWorking || awaitingScreenChange {
-                interruptedWorkOnCurrentBargeIn = true
-                cancelActiveTurnAndActions(
-                    recordInTimeline: true,
-                    reason: "用户开口说话打断了正在执行的轮次"
-                )
+            referenceFrame = screenStream?.snapshotIfChangedOrStale(cachedFrame: latestFrame) ?? latestFrame
+            if !speculativeFullDuplex {
+                speechFrozen = false
+                statusBeforeFreeze = nil
+                gate.setFrozen(false)
+                if stateMachine.phase.isActivelyWorking || stateMachine.phase.isAwaitingVisualChange || pendingGuardrail != nil {
+                    if utteranceArbitrationMode != .preempting {
+                        utteranceArbitrationMode = .preempting
+                        duplexCoordinator.resetAll()
+                        cancelActiveTurnAndActions(
+                            recordInTimeline: true,
+                            clearQueue: true,
+                            reason: "检测到用户发声打断当前操作"
+                        )
+                        debugTrace.liveVoiceState = "语音打断 (等待整句说完)"
+                        debugTrace.logEvent("VOICE", "非全双工检测到人声 (ANE VAD)，立即中止在途动作并等待整句说完")
+                        triggerBackgroundWorldRefresh(debounceMs: 0)
+                        heardTranscript = ""
+                        statusMessage = "已暂停当前操作，请继续把话说完…"
+                    }
+                } else {
+                    debugTrace.liveVoiceState = "正在说话 (后台热缓存就绪)"
+                    triggerBackgroundWorldRefresh(debounceMs: 0)
+                    heardTranscript = ""
+                    statusMessage = "正在听你说…"
+                }
             } else {
-                interruptedWorkOnCurrentBargeIn = false
+                gate.setFrozen(false)
+                speechFrozen = false
+                if !stateMachine.phase.isActivelyWorking && !stateMachine.phase.isAwaitingVisualChange {
+                    debugTrace.liveVoiceState = "阶段2: 正在说话 (后台热缓存就绪)"
+                    triggerBackgroundWorldRefresh(debounceMs: 0)
+                    heardTranscript = ""
+                    statusMessage = "正在听你说…"
+                } else if stateMachine.phase.isAwaitingVisualChange {
+                    cancelActiveTurnAndActions(recordInTimeline: false, clearQueue: false, reason: "用户开口更新等待态")
+                    utteranceArbitrationMode = .preempting
+                    triggerBackgroundWorldRefresh(debounceMs: 0)
+                    heardTranscript = ""
+                    statusMessage = "正在听你说…"
+                }
             }
-            referenceFrame = screenStream?.snapshotLatest() ?? latestFrame
-            prewarmSnapshotWhileSpeaking()
-            heardTranscript = ""
-            statusMessage = "正在听你说…"
 
         case .partialTranscript(let id, let partial):
             guard activeUtteranceID == id else { return }
@@ -567,55 +800,172 @@ final class SessionController: ObservableObject {
             }
             heardTranscript = partial
 
-        case .finalTranscript(let id, let text, let speechMs, let epToFinalMs):
-            guard activeUtteranceID == id else { return }
-            activeUtteranceID = nil
-            speechFrozen = false
-            statusBeforeFreeze = nil
-            heardTranscript = text
-            debugTrace.liveVoiceState = "持续聆听"
-            debugTrace.lastSpeechDurationMs = speechMs
-            debugTrace.lastEndpointToFinalMs = epToFinalMs
-            debugTrace.logEvent(
-                "VOICE",
-                String(format: "语句完成 (发声 %.0f ms, 端点收敛 %.0f ms): \"%@\"", speechMs, epToFinalMs, String(text.prefix(60)))
+            // 1. Invalidate stale read-only speculative preflight if speech continued expanding
+            duplexCoordinator.invalidateSpeculativeIfDiverged(utteranceID: id, partial: partial)
+
+            // 2. Phase-structural Barge-In Arbitration while a turn is actively running (zero keyword tables)
+            if stateMachine.phase.isActivelyWorking {
+                if !speculativeFullDuplex {
+                    if utteranceArbitrationMode != .preempting,
+                        !VoiceBoundary.canonicalIntentKey(partial).isEmpty
+                    {
+                        utteranceArbitrationMode = .preempting
+                        speechFrozen = false
+                        statusBeforeFreeze = nil
+                        gate.setFrozen(false)
+                        duplexCoordinator.resetAll()
+                        cancelActiveTurnAndActions(
+                            recordInTimeline: true,
+                            clearQueue: true,
+                            reason: "用户开口打断当前操作：\"\(partial.prefix(24))\""
+                        )
+                        debugTrace.liveVoiceState = "语音打断 (等待整句说完)"
+                        triggerBackgroundWorldRefresh(debounceMs: 0)
+                        statusMessage = "已暂停当前操作，请继续把话说完…"
+                    }
+                    return
+                }
+
+                let canonCount = VoiceBoundary.canonicalIntentKey(partial).count
+                if utteranceArbitrationMode == .undecided {
+                    if stateMachine.phase.isFinalizingCompletedBatch && canonCount >= 2 {
+                        utteranceArbitrationMode = .appendingInParallel
+                        debugTrace.liveVoiceState = "全双工并听 (尾步续接)"
+                        debugTrace.logEvent("FULL_DUPLEX", "当前动作已处收尾，全双工并听续接新指令：\"\(partial.prefix(30))\"")
+                    } else if canonCount >= 3 {
+                        utteranceArbitrationMode = .preempting
+                        duplexCoordinator.resetAll()
+                        cancelActiveTurnAndActions(
+                            recordInTimeline: true,
+                            clearQueue: true,
+                            reason: "用户开口抢占在途轮次：\"\(partial.prefix(24))\""
+                        )
+                        debugTrace.liveVoiceState = "全双工抢占 (Barge-In)"
+                        triggerBackgroundWorldRefresh(debounceMs: 0)
+                        statusMessage = "已暂停当前步，正在听你说…"
+                    }
+                }
+                return
+            }
+
+            // 3. Intra-Utterance Co-Speech Clause Pipelining (prosodic clause punctuation boundary)
+            if speculativeFullDuplex,
+                executionMode == .copilot,
+                !stateMachine.phase.isActivelyWorking,
+                pendingGuardrail == nil,
+                !duplexCoordinator.hasActiveCoSpeechOrCommitted,
+                !duplexCoordinator.hasCommittedPrefix(for: id),
+                let split = VoiceBoundary.extractCompletedCoSpeechClause(partial)
+            {
+                duplexCoordinator.cancelSpeculativePreflight(reason: "升级为句内分句边说边做")
+                duplexCoordinator.startCoSpeechPrefixExecution(
+                    utteranceID: id,
+                    prefixClause: split.prefixClause,
+                    env: makeDuplexEnv(),
+                    isStillEligible: { [weak self] in
+                        guard let self else { return false }
+                        return self.activeUtteranceID == id && !self.stateMachine.phase.isActivelyWorking
+                    },
+                    setPassthrough: { [weak self] active in
+                        self?.setActuationPassthrough(active)
+                    },
+                    onActuatedPointUpdated: { [weak self] pt in
+                        self?.lastActuatedPoint = pt
+                    },
+                    onCommittedReceipt: { [weak self] receipt in
+                        self?.lastActionReceipt = receipt
+                        self?.triggerBackgroundWorldRefresh(debounceMs: 70)
+                    }
+                )
+            }
+
+        case .speculativePause(let id, let partial, let quietMs):
+            guard speculativeFullDuplex,
+                activeUtteranceID == id,
+                !stateMachine.phase.isActivelyWorking,
+                pendingGuardrail == nil,
+                !duplexCoordinator.hasActiveCoSpeechOrCommitted,
+                !duplexCoordinator.hasCommittedPrefix(for: id)
+            else { return }
+            duplexCoordinator.startSpeculativePreflight(
+                utteranceID: id,
+                partial: partial,
+                quietMs: quietMs,
+                env: makeDuplexEnv()
             )
 
-            if VoiceBoundary.isImmediateStopCommand(text) {
-                Stage.record(.stopShortcutTriggered)
-                debugTrace.logEvent("VOICE", "命中本地 0ms 停止口令")
-                if pendingGuardrail != nil {
-                    cancelGuardrail()
-                } else {
-                    emergencyInterrupt(reason: "已按你的语音指令停止。")
-                }
+        case .finalTranscript(let id, let text, let alternatives, let lowConfidenceSpans, let speechMs, let epToFinalMs):
+            guard activeUtteranceID == id else { return }
+            let modeAtEnd = utteranceArbitrationMode
+            activeUtteranceID = nil
+            utteranceArbitrationMode = .undecided
+            speechFrozen = false
+            statusBeforeFreeze = nil
+            gate.setFrozen(false)
+            heardTranscript = text
+            debugTrace.liveVoiceState = speculativeFullDuplex ? "持续聆听 (全双工实验)" : "持续聆听 (非全双工)"
+            debugTrace.lastSpeechDurationMs = speechMs
+            debugTrace.lastEndpointToFinalMs = epToFinalMs
+
+            let altSuffix = alternatives.isEmpty ? "" : " | alts=\(alternatives)"
+            let confSuffix = lowConfidenceSpans.isEmpty ? "" : " | lowConf=[\(lowConfidenceSpans.map(\.compactBadge).joined(separator: ", "))]"
+            debugTrace.logEvent(
+                "VOICE",
+                String(format: "语句完成 (发声 %.0f ms, 端点收敛 %.0f ms): \"%@\"%@%@", speechMs, epToFinalMs, String(text.prefix(60)), altSuffix, confSuffix)
+            )
+
+            guard !VoiceBoundary.canonicalIntentKey(text).isEmpty else {
+                duplexCoordinator.cancelSpeculativePreflight()
+                debugTrace.logEvent("VOICE", "转写结果仅含空白或标点，忽略")
                 return
             }
 
-            if pendingGuardrail != nil && VoiceBoundary.isImmediateConfirmCommand(text) {
-                Stage.record(.confirmVoiceTriggered)
-                debugTrace.logEvent("VOICE", "命中语音确认口令，放行待确认操作")
-                interruptedWorkOnCurrentBargeIn = false
-                approveGuardrail()
+            let utteranceItem = QueuedUtterance(
+                text: text,
+                alternatives: alternatives,
+                lowConfidenceSpans: lowConfidenceSpans,
+                speechDurationMs: speechMs,
+                endpointToFinalMs: epToFinalMs
+            )
+            let disposition = stateMachine.arbitrateFinalUtterance(
+                utteranceItem,
+                alreadyMarkedAppending: modeAtEnd == .appendingInParallel,
+                speculativeFullDuplex: speculativeFullDuplex
+            )
+
+            switch disposition {
+            case .enqueuedInFIFO(let depth):
+                duplexCoordinator.cancelSpeculativePreflight()
+                debugTrace.logEvent(
+                    "INTENT_QUEUE",
+                    "全双工追单已入队 (队列=\(depth))：\"\(text.prefix(48))\""
+                )
+                statusMessage = "已排队追单「\(text.prefix(18))」，当前步完成后无缝续接…"
                 return
+
+            case .preemptAndExecuteImmediately:
+                duplexCoordinator.cancelSpeculativePreflight()
+                cancelActiveTurnAndActions(
+                    recordInTimeline: true,
+                    clearQueue: true,
+                    reason: "用户新语音指令抢占：\"\(text.prefix(24))\""
+                )
+
+            case .executeImmediately:
+                break
             }
 
-            if VoiceBoundary.isNonInstructionalFiller(text) {
-                let shouldResume = interruptedWorkOnCurrentBargeIn && !currentInstructionText.isEmpty
-                interruptedWorkOnCurrentBargeIn = false
-                debugTrace.logEvent("VOICE", "过滤纯语气词 \"\(text)\"（保持原目标不变，resume=\(shouldResume)）")
-                if shouldResume {
-                    heardTranscript = currentInstructionText
-                    scheduleDecisionTurn(trigger: "过滤语气词恢复原目标")
-                } else {
-                    statusMessage = "持续聆听中 · 直接说出你的下一步指令。"
-                }
-                return
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.finalizeSpokenInstruction(
+                    utteranceID: id,
+                    text: text,
+                    alternatives: alternatives,
+                    lowConfidenceSpans: lowConfidenceSpans,
+                    speechMs: speechMs,
+                    epToFinalMs: epToFinalMs
+                )
             }
-
-            interruptedWorkOnCurrentBargeIn = false
-            pendingSpeechTimings = (speechMs, epToFinalMs)
-            submitUserInstruction(text, isSpoken: true)
 
         case .failed(let msg):
             speechFrozen = false
@@ -625,54 +975,88 @@ final class SessionController: ObservableObject {
         }
     }
 
-    private func prewarmSnapshotWhileSpeaking() {
+    private func triggerBackgroundWorldRefresh(debounceMs: Int) {
         guard useScreen else { return }
         let geo = PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
-        let obsID = observedFrameCount &+ 1
-        let inspector = axInspector
-        let frameImage = (screenStream?.snapshotLatest() ?? latestFrame)?.cgImage
         let hudNorm = (onHUDFrameProvider?()).flatMap { geo.toNormalized($0) }
-        let hintBox = lastKnownWindowBox
-        let runParallelVision = (lastNativeAXElementCount < 12 && frameImage != nil)
-        Task { [weak self] in
-            let tStart = ContinuousClock.now
-            let speculativeVisionTask: Task<(items: [VisionPerception.DetectedItem], durationMs: Double), Never>? = runParallelVision
-                ? Task.detached(priority: .userInitiated) {
-                    VisionPerception.detect(cgImage: frameImage!, hintWindowBox: hintBox, excludedHUDRect: hudNorm)
-                }
-                : nil
-
-            let timed = await inspector.snapshotTimed(observationID: obsID, geometry: geo)
-            var resolvedSnapshot = timed.snapshot
-            let nativeCount = resolvedSnapshot?.elements.count ?? 0
-            if let frameImage, VisionPerception.shouldAugment(context: resolvedSnapshot) {
-                if let speculativeVisionTask {
-                    let det = await speculativeVisionTask.value
-                    resolvedSnapshot = VisionPerception.merge(detected: det.items, into: resolvedSnapshot, observationID: obsID).snapshot
-                } else {
-                    resolvedSnapshot = VisionPerception.augment(
-                        context: resolvedSnapshot,
-                        cgImage: frameImage,
-                        observationID: obsID,
-                        excludedHUDRect: hudNorm
-                    ).snapshot
-                }
-            } else {
-                speculativeVisionTask?.cancel()
-            }
-            let finalSnapshot = resolvedSnapshot
-            let finalMs = DebugTraceStore.ms(tStart.duration(to: .now))
-            await MainActor.run {
-                self?.lastNativeAXElementCount = nativeCount
-                self?.lastKnownWindowBox = finalSnapshot?.windowBox
-                self?.prewarmedContext = (finalSnapshot, finalMs)
-                if let snap = finalSnapshot {
+        let stream = screenStream
+        let fallback = latestFrame
+        let lastPt = lastActuatedPoint
+        let cache = worldStateCache
+        Task {
+            await cache.scheduleBackgroundRefresh(
+                stream: stream,
+                fallbackFrame: fallback,
+                geometry: geo,
+                hudNormRect: hudNorm,
+                lastPointerPoint: lastPt,
+                debounceMs: debounceMs
+            )
+            if let peeked = await cache.peekLatestUIContext(), let snap = peeked.snapshot {
+                await MainActor.run { [weak self] in
                     self?.debugTrace.liveAXApp = snap.frontmostApp
                     self?.debugTrace.liveAXElementCount = snap.elements.count
-                    self?.debugTrace.liveAXScanMs = finalMs
+                    self?.debugTrace.liveAXScanMs = peeked.perceptionMs
                 }
             }
         }
+    }
+
+    private func finalizeSpokenInstruction(
+        utteranceID: UUID,
+        text: String,
+        alternatives: [String],
+        lowConfidenceSpans: [VoiceBoundary.LowConfidenceSpan],
+        speechMs: Double,
+        epToFinalMs: Double
+    ) async {
+        await duplexCoordinator.awaitOrCancelCoSpeechBeforeFinalize()
+
+        if let committed = duplexCoordinator.claimCommittedPrefix(for: utteranceID) {
+            duplexCoordinator.cancelSpeculativePreflight()
+            timeline.record("user", text, frameID: latestFrame?.id)
+            for receipt in committed.receipts {
+                timeline.record("executed", "[边说边做前置完成] \(receipt)", frameID: latestFrame?.id)
+            }
+            if VoiceBoundary.canonicalIntentKey(text) == VoiceBoundary.canonicalIntentKey(committed.prefixClause) {
+                statusMessage = committed.receipts.last ?? "已完成"
+                return
+            }
+            await waitForPostActionFrame(maxWaitMs: 180)
+            pendingSpeechTimings = (speechMs, epToFinalMs)
+            submitUserInstruction(
+                text,
+                alternatives: alternatives,
+                lowConfidenceSpans: lowConfidenceSpans,
+                isSpoken: true,
+                adoptedSpeculative: nil,
+                triggerOverride: "边说边做后半句续接",
+                committedPrefix: committed,
+                alreadyRecordedTimelineUser: true
+            )
+            return
+        }
+
+        // Adopt read-only speculative preflight whenever the final transcript has ZERO low-confidence acoustic spans (`>= 0.68` on every word)
+        // and matches `canonicalIntentKey`; whenever any low-confidence span exists (`< 0.68`), run fresh multimodal N-best disambiguation!
+        let matchedSpeculative: ActiveSpeculativePreflight?
+        if lowConfidenceSpans.isEmpty {
+            matchedSpeculative = duplexCoordinator.claimMatchingSpeculative(
+                utteranceID: utteranceID,
+                finalText: text
+            )
+        } else {
+            duplexCoordinator.cancelSpeculativePreflight(reason: "存在低置信度声学词段，交由多模态 N-best 消歧")
+            matchedSpeculative = nil
+        }
+        pendingSpeechTimings = (speechMs, epToFinalMs)
+        submitUserInstruction(
+            text,
+            alternatives: alternatives,
+            lowConfidenceSpans: lowConfidenceSpans,
+            isSpoken: true,
+            adoptedSpeculative: matchedSpeculative
+        )
     }
 
     // MARK: - User Text, Interruptions & Guardrail Controls
@@ -687,15 +1071,7 @@ final class SessionController: ObservableObject {
         draftText = ""
         isHUDTextExpanded = false
         onDefocusHUD?()
-
-        if VoiceBoundary.isImmediateStopCommand(text) {
-            emergencyInterrupt(reason: "已停止当前任务。")
-            return
-        }
-        if pendingGuardrail != nil && VoiceBoundary.isImmediateConfirmCommand(text) {
-            approveGuardrail()
-            return
-        }
+        guard !VoiceBoundary.canonicalIntentKey(text).isEmpty else { return }
         pendingSpeechTimings = nil
         submitUserInstruction(text, isSpoken: false)
     }
@@ -703,7 +1079,8 @@ final class SessionController: ObservableObject {
     func emergencyInterrupt(reason: String = "已打断当前操作，随时可以继续说或输入新指令。") {
         guard isSessionActive else { return }
         debugTrace.logEvent("INTERRUPT", reason)
-        cancelActiveTurnAndActions(recordInTimeline: true, reason: reason)
+        duplexCoordinator.resetAll()
+        cancelActiveTurnAndActions(recordInTimeline: true, clearQueue: true, closeThread: true, reason: reason)
         canopy.setBannerState(useScreen ? .activeListening : .hidden)
         canopy.clearAnnotations()
         canopy.hidePointer()
@@ -713,20 +1090,32 @@ final class SessionController: ObservableObject {
     private func handlePhysicalTakeover(reason: String) {
         guard isSessionActive else { return }
         debugTrace.logEvent("TAKEOVER", reason)
-        cancelActiveTurnAndActions(recordInTimeline: true, reason: reason)
+        duplexCoordinator.resetAll()
+        cancelActiveTurnAndActions(recordInTimeline: true, clearQueue: true, closeThread: false, reason: reason)
         canopy.setBannerState(useScreen ? .activeListening : .hidden)
         canopy.hidePointer()
         statusMessage = reason + "（你操作完后可直接开口或打字继续）"
     }
 
-    private func cancelActiveTurnAndActions(recordInTimeline: Bool, reason: String) {
-        turnGeneration &+= 1
+    private func cancelActiveTurnAndActions(
+        recordInTimeline: Bool,
+        clearQueue: Bool,
+        closeThread: Bool = false,
+        reason: String
+    ) {
+        let hadPendingGuardrail = (pendingGuardrail != nil)
+        let wasActive = stateMachine.abortActiveTurn(clearQueue: clearQueue, closeThread: closeThread) || hadPendingGuardrail
+        syncPhaseToPublishedUI()
         gate.interrupt()
+        activeStreamedStepCanceller.take()?()
         setActuationPassthrough(false)
         turnTask?.cancel()
         turnTask = nil
         waitFallbackTask?.cancel()
         waitFallbackTask = nil
+        pendingGuardrail = nil
+        awaitingPostActionLumaFlag.replace(false)
+        postActionWakeBaselineSignature = nil
         if let waiter = postActionWakeContinuation {
             postActionWakeContinuation = nil
             waiter.resume()
@@ -740,62 +1129,98 @@ final class SessionController: ObservableObject {
             debugTrace.persistSnapshotIfDebug()
             activeTraceID = nil
         }
-        let wasActive = isWorking || pendingGuardrail != nil || awaitingScreenChange
-        isWorking = false
-        awaitingScreenChange = false
-        pendingGuardrail = nil
         if recordInTimeline && wasActive {
             timeline.record("interrupted", reason, frameID: latestFrame?.id)
         }
     }
 
-    private func submitUserInstruction(_ text: String, isSpoken: Bool) {
-        let now = ContinuousClock.now
-        var resolvedInstruction = text
-        var stitchedContinuation = false
-
-        if isSpoken,
-            let prevTime = lastSpokenInstructionAt,
-            turnsUsedForInstruction <= 1
-        {
-            let gapSeconds = DebugTraceStore.ms(prevTime.duration(to: now)) / 1000.0
-            if let merged = VoiceBoundary.shouldStitchContinuation(
-                previous: currentInstructionText,
-                continuation: text,
-                gapSeconds: gapSeconds
-            ) {
-                resolvedInstruction = merged
-                stitchedContinuation = true
-                debugTrace.logEvent("VOICE", "短停顿尾音自动拼接 -> \"\(merged.prefix(80))\"")
-            }
+    private func submitUserInstruction(
+        _ text: String,
+        alternatives: [String] = [],
+        lowConfidenceSpans: [VoiceBoundary.LowConfidenceSpan] = [],
+        isSpoken: Bool,
+        adoptedSpeculative: ActiveSpeculativePreflight? = nil,
+        triggerOverride: String? = nil,
+        committedPrefix: CommittedCoSpeechPrefix? = nil,
+        alreadyRecordedTimelineUser: Bool = false
+    ) {
+        if !isSpoken {
+            duplexCoordinator.cancelSpeculativePreflight()
         }
 
         let savedRef = isSpoken ? referenceFrame : nil
-        cancelActiveTurnAndActions(
-            recordInTimeline: !stitchedContinuation && (isWorking || pendingGuardrail != nil),
-            reason: "被用户新指令覆盖"
+        let wasWorkingBefore = stateMachine.phase.isActivelyWorking || pendingGuardrail != nil
+
+        let committed = stateMachine.commitGoal(
+            text,
+            alternatives: alternatives,
+            lowConfidenceSpans: lowConfidenceSpans,
+            isSpoken: isSpoken,
+            committedPrefix: committedPrefix
         )
-        referenceFrame = savedRef
-        if isSpoken {
-            lastSpokenInstructionAt = now
-        } else {
-            lastSpokenInstructionAt = nil
+
+        // Cleanly tear down any prior running task under the previous generation without wiping our newly committed goal!
+        gate.interrupt()
+        activeStreamedStepCanceller.take()?()
+        setActuationPassthrough(false)
+        turnTask?.cancel()
+        turnTask = nil
+        waitFallbackTask?.cancel()
+        waitFallbackTask = nil
+        pendingGuardrail = nil
+        awaitingPostActionLumaFlag.replace(false)
+        postActionWakeBaselineSignature = nil
+        if let waiter = postActionWakeContinuation {
+            postActionWakeContinuation = nil
+            waiter.resume()
         }
-        currentInstructionText = resolvedInstruction
-        heardTranscript = resolvedInstruction
-        turnsUsedForInstruction = 0
-        lastBatchSteps = []
-        recentExecutedBatches = []
+        if let tid = activeTraceID {
+            debugTrace.updateTurn(tid) { trace in
+                if case .running = trace.outcome {
+                    trace.outcome = .interrupted(reason: "被用户新指令覆盖")
+                }
+            }
+            debugTrace.persistSnapshotIfDebug()
+            activeTraceID = nil
+        }
+        if wasWorkingBefore {
+            timeline.record("interrupted", "被用户新指令覆盖", frameID: latestFrame?.id)
+        }
+
+        referenceFrame = savedRef
+        heardTranscript = text
         preBatchSignature = nil
-        consecutiveNoEffectRepeats = 0
-        consecutiveStepFailures = 0
-        completedNoOpVerifyCount = 0
-        timeline.record("user", resolvedInstruction, frameID: latestFrame?.id)
-        scheduleDecisionTurn(trigger: isSpoken ? (stitchedContinuation ? "语音续句拼接" : "语音指令") : "文字指令")
+        preBatchWatermark = nil
+        if !committed.continuedClarification {
+            goalInitialFullScreen = nil
+            timeline.purgeEphemeralHintsForNewTask()
+        }
+        if !alreadyRecordedTimelineUser {
+            timeline.record("user", text, frameID: latestFrame?.id)
+        }
+        if committed.continuedClarification {
+            debugTrace.logEvent("TASK_THREAD", "延续多轮澄清任务线程 -> \(committed.resolvedGoal.replacingOccurrences(of: "\n", with: " | ").prefix(120))")
+        }
+        syncPhaseToPublishedUI()
+
+        let baseTrigger: String
+        if let triggerOverride {
+            baseTrigger = triggerOverride
+        } else if committed.continuedClarification {
+            baseTrigger = isSpoken ? "语音澄清续接" : "文字澄清续接"
+        } else {
+            baseTrigger = isSpoken ? "语音指令" : "文字指令"
+        }
+        let triggerLabel = adoptedSpeculative != nil ? "\(baseTrigger) ⚡️投机命中" : baseTrigger
+        scheduleDecisionTurn(
+            generation: committed.generation,
+            trigger: triggerLabel,
+            adoptedSpeculative: adoptedSpeculative
+        )
     }
 
     func approveGuardrail() {
-        guard isSessionActive, let pending = pendingGuardrail, !isWorking else { return }
+        guard isSessionActive, let pending = pendingGuardrail, !stateMachine.phase.isActivelyWorking else { return }
         pendingGuardrail = nil
         Stage.record(.guardrailApproved)
         debugTrace.logEvent("GUARDRAIL", "用户已确认执行：\(pending.step.summary)")
@@ -803,24 +1228,35 @@ final class SessionController: ObservableObject {
         canopy.setBannerState(.acting)
 
         let freshTicket = gate.issue()
-        let gen = turnGeneration
-        isWorking = true
+        let gen = stateMachine.generation
+        let approveWatermark = latestFrame.map { FrameWatermark(frameID: $0.id, signature: $0.signature) }
+        preBatchSignature = latestFrame?.signature
+        preBatchWatermark = approveWatermark
+        stateMachine.enterActuating(
+            observationID: pending.uiContext?.observationID,
+            isCompletedStatus: pending.planStatusAfterBatch == .completed,
+            watermark: approveWatermark
+        )
+        syncPhaseToPublishedUI()
         activeTraceID = pending.traceID
         statusMessage = "已确认，正在执行 · \(pending.step.summary)"
 
         turnTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.turnGeneration == gen {
+                if self.stateMachine.generation == gen {
                     self.setActuationPassthrough(false)
                 }
             }
             do {
                 let allSteps = [pending.step] + pending.remainingSteps
                 var effectiveStatus = pending.planStatusAfterBatch
+                var narrationCommitted = false
                 let completed = try await self.runStepBatch(
                     allSteps,
                     planStatus: pending.planStatusAfterBatch,
+                    narration: pending.narration,
+                    hasCommittedNarration: &narrationCommitted,
                     effectiveStatusOut: &effectiveStatus,
                     ticket: freshTicket,
                     geometry: PrimaryScreen.currentGeometry() ?? pending.geometry,
@@ -831,9 +1267,14 @@ final class SessionController: ObservableObject {
                     turnStartedClock: pending.turnStartedClock
                 )
                 if completed {
+                    let approvedSemantic = allSteps.map { $0.semanticLoopSignature(in: pending.uiContext) }
                     await self.advanceAfterBatch(
                         executedSteps: allSteps,
+                        semanticSteps: approvedSemantic,
                         status: effectiveStatus,
+                        narration: pending.narration,
+                        uiContext: pending.uiContext,
+                        observationID: pending.uiContext?.observationID,
                         ticket: freshTicket,
                         generation: gen,
                         traceID: pending.traceID,
@@ -859,28 +1300,35 @@ final class SessionController: ObservableObject {
                 trace.outcome = .interrupted(reason: "用户取消了敏感操作：\(blockedSummary)")
                 trace.totalWallMs = DebugTraceStore.ms(pending.turnStartedClock.duration(to: .now))
             }
+            debugTrace.persistSnapshotIfDebug()
         }
         gate.interrupt()
         canopy.clearAnnotations()
-        canopy.setBannerState(useScreen ? .activeListening : .hidden)
         timeline.record("user_declined", "User declined confirmation for: \(blockedSummary)", frameID: latestFrame?.id)
         statusMessage = "已取消「\(blockedSummary)」。你可以告诉我要怎么改。"
+        finishTurnAndDrainOrIdle(terminalStatus: nil)
     }
 
-    // MARK: - Core Observation -> Model -> Safety -> Actuation Loop (with Full Millisecond Tracing)
+    // MARK: - Core Observation -> Model -> Safety -> Actuation Loop
 
-    private func scheduleDecisionTurn(trigger: String) {
-        guard isSessionActive, turnTask == nil else { return }
-        let gen = turnGeneration
-        isWorking = true
+    private func scheduleDecisionTurn(
+        generation: UInt64,
+        trigger: String,
+        adoptedSpeculative: ActiveSpeculativePreflight? = nil
+    ) {
+        guard isSessionActive, turnTask == nil, stateMachine.generation == generation else {
+            adoptedSpeculative?.task.cancel()
+            return
+        }
+        syncPhaseToPublishedUI()
         canopy.setBannerState(useScreen ? .acting : .hidden)
-        statusMessage = "正在观察主屏并思考下一步…"
+        statusMessage = adoptedSpeculative != nil ? "命中投机预推理，即将执行…" : "正在观察主屏并思考下一步…"
 
         let speechTimings = pendingSpeechTimings
         pendingSpeechTimings = nil
         let traceID = debugTrace.beginTurn(
             trigger: trigger,
-            userText: currentInstructionText,
+            userText: stateMachine.ledger.primaryGoal,
             provider: provider,
             model: modelName,
             effort: reasoningEffort,
@@ -894,11 +1342,13 @@ final class SessionController: ObservableObject {
             guard let self else { return }
             do {
                 try await self.executeSingleDecisionTurn(
-                    generation: gen,
+                    generation: generation,
                     traceID: traceID,
-                    turnStartedClock: turnStartClock
+                    turnStartedClock: turnStartClock,
+                    adoptedSpeculative: adoptedSpeculative
                 )
             } catch is CancellationError {
+                adoptedSpeculative?.task.cancel()
                 self.debugTrace.updateTurn(traceID) { trace in
                     if case .running = trace.outcome {
                         trace.outcome = .interrupted(reason: "轮次被取消")
@@ -906,7 +1356,8 @@ final class SessionController: ObservableObject {
                     trace.totalWallMs = DebugTraceStore.ms(turnStartClock.duration(to: .now))
                 }
             } catch {
-                self.handleTurnFailure(error, generation: gen, traceID: traceID, turnStartedClock: turnStartClock)
+                adoptedSpeculative?.task.cancel()
+                self.handleTurnFailure(error, generation: generation, traceID: traceID, turnStartedClock: turnStartClock)
             }
         }
     }
@@ -914,284 +1365,452 @@ final class SessionController: ObservableObject {
     private func executeSingleDecisionTurn(
         generation: UInt64,
         traceID: UUID,
-        turnStartedClock: ContinuousClock.Instant
+        turnStartedClock: ContinuousClock.Instant,
+        adoptedSpeculative: ActiveSpeculativePreflight? = nil
     ) async throws {
-        guard maxTurnsPerInstruction == 0 || turnsUsedForInstruction < maxTurnsPerInstruction else {
+        guard maxTurnsPerInstruction == 0 || stateMachine.ledger.turnsUsed < maxTurnsPerInstruction else {
+            adoptedSpeculative?.task.cancel()
             throw PlumeError("已达到单次指令连续执行上限（\(maxTurnsPerInstruction) 步）。可继续说话补充，或在设置中调高上限。")
         }
 
         let ticket = gate.issue()
         let geometry = PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
 
-        // 1. Capture freshest Main Display frame + aligned Accessibility @ref snapshot
         var currentFrame: LiveScreenFrame?
         var uiContext: UIContextSnapshot?
-        var frameCaptureMs = 0.0
-        var axScanMs = 0.0
-        var usedPrewarmedAX = false
+        var pipelinedFirstOutcome: StreamedStepOutcome?
+        var pipelinedFirstFailedFallback = false
+        let plan: AgentTurnPlan
 
-        if useScreen {
-            let tFrame0 = ContinuousClock.now
-            if let stream = screenStream {
-                currentFrame = stream.snapshotLatest(forceFreshEncode: true) ?? latestFrame
-                if currentFrame == nil {
-                    let waitStart = ContinuousClock.now
-                    while currentFrame == nil, waitStart.duration(to: .now) < .milliseconds(1500) {
-                        try Task.checkCancellation()
-                        try await Task.sleep(for: .milliseconds(40))
-                        currentFrame = stream.snapshotLatest(forceFreshEncode: true) ?? latestFrame
-                    }
-                }
-                if let currentFrame {
-                    latestFrame = currentFrame
-                    observedFrameCount = currentFrame.id
-                    recordFrameTelemetry(currentFrame, source: "决策快照")
+        // FAST PATH: Adopt already-streaming Read-Only Speculative Preflight behind Strict Commit Barrier
+        // ONLY when causal `mutationEpoch` and live screen `LumaSignature` remain coherent!
+        var verifiedSpeculative: (spec: ActiveSpeculativePreflight, out: SpeculativePreflightOutcome)?
+        if let spec = adoptedSpeculative, let specOut = try? await spec.task.value {
+            try ensureTurnAlive(ticket: ticket, generation: generation)
+            var isCoherent = true
+            if useScreen, let specSnap = specOut.snapshot {
+                let liveEpoch = await worldStateCache.currentEpoch()
+                let liveSig = screenStream?.latestRawSignature() ?? latestFrame?.signature
+                if specSnap.mutationEpoch != liveEpoch {
+                    isCoherent = false
+                } else if let liveSig, liveSig.diff(from: specSnap.frame.signature).isMaterialChange {
+                    isCoherent = false
                 }
             }
-            frameCaptureMs = DebugTraceStore.ms(tFrame0.duration(to: .now))
-
-            let obsID = currentFrame?.id ?? (observedFrameCount &+ 1)
-            let hudNorm = (onHUDFrameProvider?()).flatMap { geometry.toNormalized($0) }
-            if let prewarmed = prewarmedContext {
-                uiContext = prewarmed.snapshot
-                axScanMs = prewarmed.durationMs
-                usedPrewarmedAX = true
-                prewarmedContext = nil
+            if isCoherent {
+                verifiedSpeculative = (spec, specOut)
             } else {
-                let tPercept0 = ContinuousClock.now
-                let cgForParallel = (lastNativeAXElementCount < 12) ? currentFrame?.cgImage : nil
-                let hintBox = lastKnownWindowBox
-                let speculativeVisionTask: Task<(items: [VisionPerception.DetectedItem], durationMs: Double), Never>? = cgForParallel.map { img in
-                    Task.detached(priority: .userInitiated) {
-                        VisionPerception.detect(cgImage: img, hintWindowBox: hintBox, excludedHUDRect: hudNorm)
-                    }
-                }
-
-                let timed = await axInspector.snapshotTimed(observationID: obsID, geometry: geometry)
-                uiContext = timed.snapshot
-                lastNativeAXElementCount = uiContext?.elements.count ?? 0
-                lastKnownWindowBox = uiContext?.windowBox
-
-                if VisionPerception.shouldAugment(context: uiContext), let cf = currentFrame {
-                    if let speculativeVisionTask {
-                        let det = await speculativeVisionTask.value
-                        let merged = VisionPerception.merge(detected: det.items, into: uiContext, observationID: obsID)
-                        uiContext = merged.snapshot
-                        axScanMs = DebugTraceStore.ms(tPercept0.duration(to: .now))
-                        if merged.addedCount > 0 {
-                            debugTrace.logEvent(
-                                "VISION_SOM",
-                                String(format: "并行端侧视觉感知补齐 %d 个 #ID 控件 (总感知 %.1f ms)", merged.addedCount, axScanMs)
-                            )
-                        }
-                    } else {
-                        let cgImg = cf.cgImage
-                        let existingContext = uiContext
-                        let visionTask = Task.detached(priority: .userInitiated) {
-                            VisionPerception.augment(
-                                context: existingContext,
-                                cgImage: cgImg,
-                                observationID: obsID,
-                                excludedHUDRect: hudNorm
-                            )
-                        }
-                        let fused = await visionTask.value
-                        uiContext = fused.snapshot
-                        axScanMs = DebugTraceStore.ms(tPercept0.duration(to: .now))
-                        if fused.addedCount > 0 {
-                            debugTrace.logEvent(
-                                "VISION_SOM",
-                                String(format: "端侧视觉感知补齐 %d 个 #ID 控件 (%.1f ms)", fused.addedCount, fused.durationMs)
-                            )
-                        }
-                    }
-                } else {
-                    speculativeVisionTask?.cancel()
-                    axScanMs = timed.durationMs
-                }
+                debugTrace.logEvent("SPEC_CANCEL", "预推理期间屏幕画面发生实质变化，自动回退实时采样以确保准确性")
             }
+        }
 
-            // If prewarmed snapshot still had sparse AX coverage (e.g. frame hadn't arrived yet when speech began), top up via Vision
-            if usedPrewarmedAX, let cf = currentFrame, VisionPerception.shouldAugment(context: uiContext) {
-                let cgImg = cf.cgImage
-                let existingContext = uiContext
-                let visionTask = Task.detached(priority: .userInitiated) {
-                    VisionPerception.augment(
-                        context: existingContext,
-                        cgImage: cgImg,
-                        observationID: obsID,
-                        excludedHUDRect: hudNorm
-                    )
-                }
-                let fused = await visionTask.value
-                uiContext = fused.snapshot
-                axScanMs += fused.durationMs
+        if let verified = verifiedSpeculative {
+            let spec = verified.spec
+            let specOut = verified.out
+            let hiddenOverlapMs = max(0, DebugTraceStore.ms(spec.startedClock.duration(to: turnStartedClock)))
+            currentFrame = specOut.snapshot?.frame ?? latestFrame
+            uiContext = specOut.snapshot?.uiContext
+            stateMachine.enterPlanning(observationID: uiContext?.observationID)
+            if let cf = currentFrame {
+                latestFrame = cf
+                observedFrameCount = cf.id
+                recordFrameTelemetry(cf, encodedBytes: specOut.snapshot?.somJPEG.count)
             }
-
             if let snap = uiContext {
                 frontmostAppName = snap.frontmostApp
                 debugTrace.liveAXApp = snap.frontmostApp
                 debugTrace.liveAXElementCount = snap.elements.count
-                debugTrace.liveAXScanMs = axScanMs
+                debugTrace.liveAXScanMs = specOut.snapshot?.perceptionMs ?? 0
             }
-        }
-
-        try ensureTurnAlive(ticket: ticket, generation: generation)
-
-        // 2. Render Set-of-Mark (#ID) badges + calibrated 0..1000 edge rulers + last-pointer reticle (`⊕`) onto current frame
-        let imageW = currentFrame?.pixelWidth ?? max(1, Int(geometry.quartzFrame.width))
-        let imageH = currentFrame?.pixelHeight ?? max(1, Int(geometry.quartzFrame.height))
-        var modelFrameJPEG: Data? = currentFrame?.jpeg
-        let somCount = uiContext?.elements.count ?? 0
-        if let cf = currentFrame {
-            let tSom0 = ContinuousClock.now
-            let elems = uiContext?.elements ?? []
-            if let annotated = SoMAnnotator.annotate(
-                cgImage: cf.cgImage,
-                elements: elems,
-                lastPointerPoint: lastActuatedPoint
-            ) {
-                modelFrameJPEG = annotated
+            let somCount = uiContext?.elements.count ?? 0
+            let curInfo: String
+            if let cf = currentFrame {
+                let bytes = specOut.snapshot?.somJPEG.count ?? 0
+                curInfo = String(format: "#%llu %d×%d SoM=%d (%.1f KB) [投机隐藏 %.0fms]", cf.id, cf.pixelWidth, cf.pixelHeight, somCount, Double(bytes) / 1024.0, hiddenOverlapMs)
+            } else {
+                curInfo = "无画面"
             }
-            frameCaptureMs += DebugTraceStore.ms(tSom0.duration(to: .now))
-        }
+            Stage.record(.modelTurnStarted)
+            Stage.record(.modelPlanParsed)
 
-        let tPrompt0 = ContinuousClock.now
-        let stateful = await planner.hasStatefulContext(for: provider) && turnsUsedForInstruction > 0
-        // Single-image fast path: send ONLY the fresh Set-of-Mark current frame to avoid doubling upload & ViT patch tokens!
-        referenceFrame = nil
-        let refJPEG: Data? = nil
-        let sysInstruction = PromptBuilder.systemInstruction(mode: executionMode)
-        let promptText = try PromptBuilder.buildTurnPrompt(
-            timeline: timeline,
-            activeGoal: currentInstructionText,
-            uiContext: uiContext,
-            frameID: currentFrame?.id,
-            imageWidth: imageW,
-            imageHeight: imageH,
-            hasReferenceFrame: false,
-            incrementalOnly: stateful
-        )
-        let promptBuildMs = DebugTraceStore.ms(tPrompt0.duration(to: .now))
+            let planSummaryLines = [
+                "status: \(specOut.plan.status.rawValue) (⚡️Speculative Hit, 提前重叠 \(Int(hiddenOverlapMs))ms)",
+                "narration: \(specOut.plan.narration)",
+                "annotations: \(specOut.plan.annotations.count)",
+                "steps (\(specOut.plan.steps.count)): " + (specOut.plan.steps.isEmpty ? "无" : specOut.plan.steps.map(\.summary).joined(separator: "  →  ")),
+            ].joined(separator: "\n")
 
-        let query = PlannerRequest(
-            provider: provider,
-            model: modelName,
-            effort: reasoningEffort,
-            baseURL: customBaseURL,
-            systemInstruction: sysInstruction,
-            turnPrompt: promptText,
-            referenceFrameJPEG: nil,
-            currentFrameJPEG: modelFrameJPEG,
-            isIncrementalTurn: stateful
-        )
-
-        let curInfo: String
-        if let cf = currentFrame {
-            let bytes = modelFrameJPEG?.count ?? cf.jpeg.count
-            curInfo = String(format: "#%llu %d×%d SoM=%d (%.1f KB)", cf.id, cf.pixelWidth, cf.pixelHeight, somCount, Double(bytes) / 1024.0)
+            debugTrace.updateTurn(traceID) { trace in
+                trace.isIncremental = false
+                trace.frameCaptureEncodeMs = specOut.snapshot?.somEncodeMs ?? 0
+                trace.axSnapshotMs = specOut.snapshot?.perceptionMs ?? 0
+                trace.axElementCount = somCount
+                trace.axPrewarmed = true
+                trace.promptBuildMs = specOut.promptBuildMs
+                trace.systemInstruction = specOut.systemInstruction
+                trace.turnPrompt = specOut.turnPrompt
+                trace.jsonSchema = specOut.jsonSchema
+                trace.currentFrameJPEG = specOut.snapshot?.somJPEG
+                trace.currentFrameInfo = curInfo
+                trace.rawStreamingOutput = specOut.rawReply
+                trace.deltaChunkCount = specOut.chunkCount
+                trace.ttftMs = specOut.ttftMs
+                trace.streamGenerationMs = specOut.streamGenMs
+                trace.modelTotalMs = specOut.modelTotalMs
+                trace.parseMs = specOut.parseMs
+                trace.parsedPlanText = planSummaryLines
+                trace.outcome = .running(stage: specOut.plan.steps.isEmpty ? "投机回复就绪" : "释放屏障立即执行…")
+                trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+            }
+            debugTrace.logEvent(
+                "SPEC_HIT",
+                String(
+                    format: "⚡️命中投机预推理 (提前隐藏 %.0f ms, 端点后仅等 %.1f ms 即获完整动作) -> %@ (%d 步)",
+                    hiddenOverlapMs,
+                    DebugTraceStore.ms(turnStartedClock.duration(to: .now)),
+                    specOut.plan.status.rawValue,
+                    specOut.plan.steps.count
+                )
+            )
+            plan = specOut.plan
         } else {
-            curInfo = "无画面"
-        }
-        let refInfo: String? = nil
+            var frameCaptureMs = 0.0
+            var axScanMs = 0.0
+            var usedCacheHit = false
+            var modelFrameJPEG: Data?
+            var modelFrameDataURL: String?
 
-        debugTrace.updateTurn(traceID) { trace in
-            trace.isIncremental = stateful
-            trace.frameCaptureEncodeMs = frameCaptureMs
-            trace.axSnapshotMs = axScanMs
-            trace.axElementCount = somCount
-            trace.axPrewarmed = usedPrewarmedAX
-            trace.promptBuildMs = promptBuildMs
-            trace.systemInstruction = sysInstruction
-            trace.turnPrompt = promptText
-            trace.jsonSchema = query.jsonSchema
-            trace.currentFrameJPEG = modelFrameJPEG
-            trace.currentFrameInfo = curInfo
-            trace.referenceFrameJPEG = refJPEG
-            trace.referenceFrameInfo = refInfo
-            trace.outcome = .running(stage: "等待模型首字 (TTFT)…")
-        }
-        debugTrace.logEvent(
-            "MODEL_REQ",
-            String(format: "发送请求 -> %@ | 图=%@ | AX=%d项 (%.1fms) | prompt=%d字", modelName, curInfo, uiContext?.elements.count ?? 0, axScanMs, promptText.count)
-        )
-
-        Stage.record(.modelTurnStarted)
-        turnsUsedForInstruction += 1
-
-        // 3. Call Model & Measure TTFT + Streaming Generation Time
-        let tModel0 = ContinuousClock.now
-        let firstTokenInstant = Latest<ContinuousClock.Instant>()
-        let chunkCounter = Latest<Int>(0)
-
-        let rawReply = try await planner.complete(query) { [weak self] partialJSON in
-            let now = ContinuousClock.now
-            var recordedFirst: Double?
-            if firstTokenInstant.load() == nil {
-                firstTokenInstant.replace(now)
-                recordedFirst = DebugTraceStore.ms(tModel0.duration(to: now))
-            }
-            let nextCount = (chunkCounter.load() ?? 0) + 1
-            chunkCounter.replace(nextCount)
-            let preview = Self.extractStreamingNarrationPreview(from: partialJSON)
-
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if let ttft = recordedFirst {
-                    self.debugTrace.logEvent("MODEL_TTFT", String(format: "收到首个流式 Token (TTFT = %.1f ms)", ttft))
-                }
-                self.debugTrace.updateTurn(traceID) { trace in
-                    if let ttft = recordedFirst {
-                        trace.ttftMs = ttft
-                        trace.outcome = .running(stage: "模型流式输出中…")
+            if useScreen {
+                let hudNorm = (onHUDFrameProvider?()).flatMap { geometry.toNormalized($0) }
+                let tAcquire0 = ContinuousClock.now
+                var prepared = await worldStateCache.acquireSnapshot(
+                    stream: screenStream,
+                    fallbackFrame: latestFrame,
+                    geometry: geometry,
+                    hudNormRect: hudNorm,
+                    lastPointerPoint: lastActuatedPoint
+                )
+                if prepared == nil, let stream = screenStream {
+                    let waitStart = ContinuousClock.now
+                    while prepared == nil, waitStart.duration(to: .now) < .milliseconds(1400) {
+                        try Task.checkCancellation()
+                        try await Task.sleep(for: .milliseconds(35))
+                        prepared = await worldStateCache.acquireSnapshot(
+                            stream: stream,
+                            fallbackFrame: latestFrame,
+                            geometry: geometry,
+                            hudNormRect: hudNorm,
+                            lastPointerPoint: lastActuatedPoint
+                        )
                     }
-                    trace.rawStreamingOutput = partialJSON
-                    trace.deltaChunkCount = nextCount
-                    trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
                 }
-                if let preview, self.turnGeneration == generation, self.isWorking {
-                    self.statusMessage = preview
+                let acquireWallMs = DebugTraceStore.ms(tAcquire0.duration(to: .now))
+                if let prep = prepared {
+                    currentFrame = prep.frame
+                    uiContext = prep.uiContext
+                    modelFrameJPEG = prep.somJPEG
+                    modelFrameDataURL = prep.base64DataURL
+                    usedCacheHit = prep.wasCacheHit
+                    frameCaptureMs = prep.wasCacheHit ? 0.0 : prep.somEncodeMs
+                    axScanMs = prep.wasCacheHit ? acquireWallMs : prep.perceptionMs
+                    latestFrame = prep.frame
+                    observedFrameCount = prep.frame.id
+                    recordFrameTelemetry(prep.frame, encodedBytes: prep.somJPEG.count)
+                }
+                if let snap = uiContext {
+                    if goalInitialFullScreen == nil {
+                        goalInitialFullScreen = snap.isFullScreen
+                    }
+                    frontmostAppName = snap.frontmostApp
+                    debugTrace.liveAXApp = snap.frontmostApp
+                    debugTrace.liveAXElementCount = snap.elements.count
+                    debugTrace.liveAXScanMs = axScanMs
+                }
+            }
+
+            try ensureTurnAlive(ticket: ticket, generation: generation)
+
+            let imageW = currentFrame?.pixelWidth ?? max(1, Int(geometry.quartzFrame.width))
+            let imageH = currentFrame?.pixelHeight ?? max(1, Int(geometry.quartzFrame.height))
+            let somCount = uiContext?.elements.count ?? 0
+
+            let tPrompt0 = ContinuousClock.now
+            let priorTurnsUsed = stateMachine.ledger.turnsUsed
+            let activeCommittedPrefix = stateMachine.ledger.committedPrefix
+            let stateful = await planner.hasStatefulContext(for: provider) && priorTurnsUsed > 0
+            referenceFrame = nil
+            let sysInstruction = PromptBuilder.systemInstruction(mode: executionMode)
+            let promptText = try PromptBuilder.buildTurnPrompt(
+                timeline: timeline,
+                activeGoal: stateMachine.ledger.primaryGoal,
+                committedPrefix: activeCommittedPrefix,
+                forbiddenDeadActions: stateMachine.ledger.forbiddenDeadActions,
+                uiContext: uiContext,
+                frameID: currentFrame?.id,
+                imageWidth: imageW,
+                imageHeight: imageH,
+                hasReferenceFrame: false,
+                incrementalOnly: stateful
+            )
+            let promptBuildMs = DebugTraceStore.ms(tPrompt0.duration(to: .now))
+
+            let query = PlannerRequest(
+                provider: provider,
+                model: modelName,
+                effort: reasoningEffort,
+                baseURL: customBaseURL,
+                systemInstruction: sysInstruction,
+                turnPrompt: promptText,
+                referenceFrameJPEG: nil,
+                currentFrameJPEG: modelFrameJPEG,
+                currentFrameDataURL: modelFrameDataURL,
+                isIncrementalTurn: stateful
+            )
+
+            let curInfo: String
+            if let cf = currentFrame {
+                let bytes = modelFrameJPEG?.count ?? 0
+                let cacheTag = usedCacheHit ? " [Cache 0ms]" : ""
+                curInfo = String(format: "#%llu %d×%d SoM=%d (%.1f KB)%@", cf.id, cf.pixelWidth, cf.pixelHeight, somCount, Double(bytes) / 1024.0, cacheTag)
+            } else {
+                curInfo = "无画面"
+            }
+
+            debugTrace.updateTurn(traceID) { trace in
+                trace.isIncremental = stateful
+                trace.frameCaptureEncodeMs = frameCaptureMs
+                trace.axSnapshotMs = axScanMs
+                trace.axElementCount = somCount
+                trace.axPrewarmed = usedCacheHit
+                trace.promptBuildMs = promptBuildMs
+                trace.systemInstruction = sysInstruction
+                trace.turnPrompt = promptText
+                trace.jsonSchema = query.jsonSchema
+                trace.currentFrameJPEG = modelFrameJPEG
+                trace.currentFrameInfo = curInfo
+                trace.referenceFrameJPEG = nil
+                trace.referenceFrameInfo = nil
+                trace.outcome = .running(stage: "等待模型首字 (TTFT)…")
+            }
+            debugTrace.logEvent(
+                "MODEL_REQ",
+                String(format: "发送请求 -> %@ | 图=%@ | 感知=%d项 (%.1fms) | prompt=%d字", modelName, curInfo, somCount, axScanMs, promptText.count)
+            )
+
+            Stage.record(.modelTurnStarted)
+            stateMachine.enterPlanning(observationID: uiContext?.observationID)
+
+            let tModel0 = ContinuousClock.now
+            let firstTokenInstant = Latest<ContinuousClock.Instant>()
+            let chunkCounter = Latest<Int>(0)
+            let firstStepPipelined = Latest<Bool>(false)
+            let streamedStepCandidateBox = Latest<AgentStep>()
+            let streamedStepTaskBox = Latest<Task<StreamedStepOutcome?, any Error>>()
+            let streamedCancellerBox = activeStreamedStepCanceller
+            let curMode = executionMode
+            let localActuator = actuator
+            let localInspector = axInspector
+            let localCache = worldStateCache
+            let localGate = gate
+            let snapContext = uiContext
+            let desiredFS = goalInitialFullScreen.map { !$0 }
+            let smSnapshot = stateMachine
+            let forbiddenSnapshot = stateMachine.ledger.forbiddenDeadActions
+            let streamWatermarkSource = currentFrame ?? latestFrame
+            let streamWatermark = streamWatermarkSource.map { FrameWatermark(frameID: $0.id, signature: $0.signature) }
+
+            let rawReply: String
+            do {
+                rawReply = try await planner.complete(query) { [weak self] partialJSON in
+                    let now = ContinuousClock.now
+                    var recordedFirst: Double?
+                    if firstTokenInstant.load() == nil {
+                        firstTokenInstant.replace(now)
+                        recordedFirst = DebugTraceStore.ms(tModel0.duration(to: now))
+                    }
+                    let nextCount = (chunkCounter.load() ?? 0) + 1
+                    chunkCounter.replace(nextCount)
+                    let preview = Self.extractStreamingNarrationPreview(from: partialJSON)
+
+                    var newlyPipelinedStep: AgentStep?
+                    if curMode == .copilot,
+                        firstStepPipelined.load() != true,
+                        localGate.isValid(ticket),
+                        let firstStep = AgentTurnPlan.extractFirstStreamingStep(from: partialJSON),
+                        SafetyPolicy.evaluate(step: firstStep, context: snapContext, mode: .copilot) == .allow
+                    {
+                        let firstSig = [firstStep.semanticLoopSignature(in: snapContext)]
+                        let loopBlocked = forbiddenSnapshot.contains(firstStep.summary)
+                            || smSnapshot.evaluateLoopGuard(
+                                steps: [firstStep],
+                                semanticSignatures: firstSig,
+                                isRepeatableNavigationOnly: Self.isRepeatableNavigationBatch([firstStep])
+                            ).shouldTrip
+                        if !loopBlocked {
+                            firstStepPipelined.replace(true)
+                            streamedStepCandidateBox.replace(firstStep)
+                            newlyPipelinedStep = firstStep
+                            let stepTask = Task<StreamedStepOutcome?, any Error> { [weak self] in
+                                let dyn = await localActuator.dynamicSafetyRecheck(
+                                    for: firstStep,
+                                    geometry: geometry,
+                                    uiContext: snapContext,
+                                    mode: .copilot
+                                )
+                                guard dyn == .allow, localGate.isValid(ticket), !Task.isCancelled else {
+                                    return nil
+                                }
+                                let preTopo = localInspector.currentWindowTopology(geometry: geometry)
+                                await MainActor.run {
+                                    guard let self, self.stateMachine.generation == generation else { return }
+                                    self.preBatchSignature = streamWatermarkSource?.signature
+                                    self.preBatchWatermark = streamWatermark
+                                    self.setActuationPassthrough(true)
+                                    self.statusMessage = "正在执行 · \(firstStep.summary)"
+                                }
+                                let tStep0 = ContinuousClock.now
+                                do {
+                                    let execRes = try await localActuator.execute(
+                                        firstStep,
+                                        ticket: ticket,
+                                        gate: localGate,
+                                        geometry: geometry,
+                                        uiContext: snapContext,
+                                        desiredFullScreen: desiredFS
+                                    )
+                                    let stepMs = DebugTraceStore.ms(tStep0.duration(to: .now))
+                                    switch firstStep {
+                                    case .wait, .move:
+                                        break
+                                    default:
+                                        await localCache.bumpMutationEpoch()
+                                    }
+                                    await MainActor.run {
+                                        if self?.stateMachine.generation == generation {
+                                            self?.setActuationPassthrough(false)
+                                        }
+                                    }
+                                    return StreamedStepOutcome(
+                                        step: firstStep,
+                                        receipt: execRes.receipt,
+                                        actuatedPoint: execRes.actuatedPoint,
+                                        durationMs: stepMs,
+                                        preStepTopology: preTopo
+                                    )
+                                } catch {
+                                    await MainActor.run {
+                                        if self?.stateMachine.generation == generation {
+                                            self?.setActuationPassthrough(false)
+                                        }
+                                    }
+                                    throw error
+                                }
+                            }
+                            streamedStepTaskBox.replace(stepTask)
+                            streamedCancellerBox.replace {
+                                stepTask.cancel()
+                            }
+                        }
+                    }
+                    let pipelinedSummary = newlyPipelinedStep?.summary
+
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if let ttft = recordedFirst {
+                            self.debugTrace.logEvent("MODEL_TTFT", String(format: "收到首个流式 Token (TTFT = %.1f ms)", ttft))
+                        }
+                        if let pipelinedSummary {
+                            self.debugTrace.logEvent("SSE_PIPELINE", "SSE 首步闭合即刻并行执行 -> \(pipelinedSummary)")
+                        }
+                        self.debugTrace.updateTurn(traceID) { trace in
+                            if let ttft = recordedFirst {
+                                trace.ttftMs = ttft
+                                trace.outcome = .running(stage: "模型流式输出中…")
+                            }
+                            trace.rawStreamingOutput = partialJSON
+                            trace.deltaChunkCount = nextCount
+                            trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+                        }
+                        if let preview, self.stateMachine.generation == generation, self.stateMachine.phase.isActivelyWorking {
+                            self.statusMessage = preview
+                        }
+                    }
+                }
+            } catch {
+                _ = streamedCancellerBox.take()
+                streamedStepTaskBox.load()?.cancel()
+                throw error
+            }
+
+            let tModelDone = ContinuousClock.now
+            let modelTotalMs = DebugTraceStore.ms(tModel0.duration(to: tModelDone))
+            let ttftVal = firstTokenInstant.load().map { DebugTraceStore.ms(tModel0.duration(to: $0)) } ?? modelTotalMs
+            let streamGenMs = max(0, modelTotalMs - ttftVal)
+
+            try ensureTurnAlive(ticket: ticket, generation: generation)
+
+            let tParse0 = ContinuousClock.now
+            let parsed = try AgentTurnPlan.parse(rawReply)
+            let parseMs = DebugTraceStore.ms(tParse0.duration(to: .now))
+            Stage.record(.modelPlanParsed)
+
+            let planSummaryLines = [
+                "status: \(parsed.status.rawValue)",
+                "narration: \(parsed.narration)",
+                "annotations: \(parsed.annotations.count)",
+                "steps (\(parsed.steps.count)): " + (parsed.steps.isEmpty ? "无" : parsed.steps.map(\.summary).joined(separator: "  →  ")),
+            ].joined(separator: "\n")
+
+            debugTrace.updateTurn(traceID) { trace in
+                trace.rawStreamingOutput = rawReply
+                trace.ttftMs = ttftVal
+                trace.streamGenerationMs = streamGenMs
+                trace.modelTotalMs = modelTotalMs
+                trace.parseMs = parseMs
+                trace.parsedPlanText = planSummaryLines
+                trace.outcome = .running(stage: parsed.steps.isEmpty ? "模型回复完成" : "执行动作队列…")
+                trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+            }
+            debugTrace.logEvent(
+                "MODEL_DONE",
+                String(format: "推理完成 (总计 %.1f ms = TTFT %.1f ms + 流 %.1f ms) -> %@ (%d 步)", modelTotalMs, ttftVal, streamGenMs, parsed.status.rawValue, parsed.steps.count)
+            )
+            plan = parsed
+
+            if let stepTask = streamedStepTaskBox.load() {
+                defer { _ = streamedCancellerBox.take() }
+                if parsed.steps.first == streamedStepCandidateBox.load() {
+                    do {
+                        pipelinedFirstOutcome = try await stepTask.value
+                    } catch let stepErr as PlumeError where stateMachine.ledger.consecutiveStepFailures < 1 {
+                        try ensureTurnAlive(ticket: ticket, generation: generation)
+                        stateMachine.ledger.consecutiveStepFailures += 1
+                        let failedSummary = parsed.steps.first?.summary ?? "首步"
+                        let errReceipt = "\(failedSummary) 未成功：\(stepErr.message)"
+                        timeline.record("step_error", errReceipt, frameID: latestFrame?.id)
+                        debugTrace.updateTurn(traceID) { trace in
+                            trace.stepTraces.append(
+                                StepTrace(
+                                    index: trace.stepTraces.count + 1,
+                                    summary: failedSummary,
+                                    safetyDecision: "自动放行",
+                                    durationMs: 0,
+                                    result: "失败回退 -> \(stepErr.message)"
+                                )
+                            )
+                        }
+                        debugTrace.logEvent("STEP_FALLBACK", errReceipt)
+                        pipelinedFirstFailedFallback = true
+                    }
+                } else {
+                    stepTask.cancel()
                 }
             }
         }
-
-        let tModelDone = ContinuousClock.now
-        let modelTotalMs = DebugTraceStore.ms(tModel0.duration(to: tModelDone))
-        let ttftVal = firstTokenInstant.load().map { DebugTraceStore.ms(tModel0.duration(to: $0)) } ?? modelTotalMs
-        let streamGenMs = max(0, modelTotalMs - ttftVal)
 
         try ensureTurnAlive(ticket: ticket, generation: generation)
-
-        // 4. Parse & Validate Plan
-        let tParse0 = ContinuousClock.now
-        let plan = try AgentTurnPlan.parse(rawReply)
-        let parseMs = DebugTraceStore.ms(tParse0.duration(to: .now))
-        Stage.record(.modelPlanParsed)
-
-        let planSummaryLines = [
-            "status: \(plan.status.rawValue)",
-            "narration: \(plan.narration)",
-            "annotations: \(plan.annotations.count)",
-            "steps (\(plan.steps.count)): " + (plan.steps.isEmpty ? "无" : plan.steps.map(\.summary).joined(separator: "  →  ")),
-        ].joined(separator: "\n")
-
-        debugTrace.updateTurn(traceID) { trace in
-            trace.rawStreamingOutput = rawReply
-            trace.ttftMs = ttftVal
-            trace.streamGenerationMs = streamGenMs
-            trace.modelTotalMs = modelTotalMs
-            trace.parseMs = parseMs
-            trace.parsedPlanText = planSummaryLines
-            trace.outcome = .running(stage: plan.steps.isEmpty ? "模型回复完成" : "执行动作队列…")
-            trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
-        }
-        debugTrace.logEvent(
-            "MODEL_DONE",
-            String(format: "推理完成 (总计 %.1f ms = TTFT %.1f ms + 流 %.1f ms) -> %@ (%d 步)", modelTotalMs, ttftVal, streamGenMs, plan.status.rawValue, plan.steps.count)
-        )
-
         statusMessage = plan.narration
-        timeline.record("assistant", plan.narration, frameID: currentFrame?.id)
+        var hasCommittedAssistantNarration = false
 
         if useScreen && !plan.annotations.isEmpty {
             let persistDuration: Double? = (executionMode == .guideOnly || plan.status != .acting) ? 10.0 : 4.5
@@ -1202,41 +1821,136 @@ final class SessionController: ObservableObject {
             )
         }
 
-        // 4b. Anti-Stuck & Anti-Oscillation Loop Breaker:
-        // Catches both period-1 (`A -> A -> A`) and period-2/3 (`A -> B -> A -> B`) unproductive cycles,
-        // while allowing legitimate repeated directional scrolling or arrow-key navigation!
-        let isRepeatableNavigationOnly = Self.isRepeatableNavigationBatch(plan.steps)
-        let recentIdenticalCount = recentExecutedBatches.suffix(5).filter { $0 == plan.steps }.count
-        if !plan.steps.isEmpty && !isRepeatableNavigationOnly
-            && ((plan.steps == lastBatchSteps && consecutiveNoEffectRepeats >= 2) || recentIdenticalCount >= 2)
-        {
-            let stopMsg = "检测到连续重复或往复震荡操作但未推进任务，已自动停下等待你补充说明。"
-            debugTrace.updateTurn(traceID) { trace in
-                trace.outcome = .completed(status: "防震荡循环熔断暂停")
-                trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+        if pipelinedFirstFailedFallback {
+            if !plan.narration.isEmpty {
+                timeline.record("assistant", plan.narration, frameID: currentFrame?.id)
+                hasCommittedAssistantNarration = true
             }
-            debugTrace.logEvent("LOOP_GUARD", "检测到周期重复/震荡动作，自动熔断：\(plan.steps.map(\.summary).joined(separator: " -> "))")
-            debugTrace.persistSnapshotIfDebug()
-            statusMessage = stopMsg
-            isWorking = false
-            turnTask = nil
-            activeTraceID = nil
-            canopy.setBannerState(useScreen ? .activeListening : .hidden)
-            canopy.hidePointer()
+            let fallbackSig = plan.steps.prefix(1).map { $0.semanticLoopSignature(in: uiContext) }
+            await advanceAfterBatch(
+                executedSteps: Array(plan.steps.prefix(1)),
+                semanticSteps: fallbackSig,
+                status: .acting,
+                narration: plan.narration,
+                uiContext: uiContext,
+                observationID: uiContext?.observationID,
+                ticket: ticket,
+                generation: generation,
+                traceID: traceID,
+                turnStartedClock: turnStartedClock
+            )
             return
         }
 
-        // 5. Execute Micro-Batch Steps
-        preBatchSignature = currentFrame?.signature ?? latestFrame?.signature
+        // Deterministic Loop / Oscillation / Closed-Loop Duplicate Breaker via `TurnStateMachine`
+        let isRepeatableNavigationOnly = Self.isRepeatableNavigationBatch(plan.steps)
+        let currentSemanticSig = plan.steps.map { $0.semanticLoopSignature(in: uiContext) }
+        if pipelinedFirstOutcome == nil {
+            let loopEval = stateMachine.evaluateLoopGuard(
+                steps: plan.steps,
+                semanticSignatures: currentSemanticSig,
+                isRepeatableNavigationOnly: isRepeatableNavigationOnly
+            )
+            if loopEval.shouldTrip {
+                let stopMsg = loopEval.isClosedLoopDuplicate
+                    ? "上一步操作未引起界面响应，已避免重复无效动作并等待你下一步指示。"
+                    : "检测到连续重复或往复震荡操作但未推进任务，已自动停下等待你补充说明。"
+                debugTrace.updateTurn(traceID) { trace in
+                    trace.outcome = .completed(status: "防震荡循环熔断暂停")
+                    trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+                }
+                debugTrace.logEvent("LOOP_GUARD", "检测到重复/震荡或无效复核动作，自动熔断：\(plan.steps.map(\.summary).joined(separator: " -> "))")
+                debugTrace.persistSnapshotIfDebug()
+                statusMessage = stopMsg
+                finishTurnAndDrainOrIdle(terminalStatus: nil)
+                return
+            }
+        }
+
+        // Execute Micro-Batch Steps (skipping `steps[0]` if SSE Streaming Step Pipeline already executed it in parallel!)
+        let watermarkSource = currentFrame ?? latestFrame
+        let batchWatermark = watermarkSource.map { FrameWatermark(frameID: $0.id, signature: $0.signature) }
+        if pipelinedFirstOutcome == nil {
+            preBatchSignature = watermarkSource?.signature
+            preBatchWatermark = batchWatermark
+        }
+        stateMachine.enterActuating(
+            observationID: uiContext?.observationID,
+            isCompletedStatus: plan.status == .completed,
+            watermark: preBatchWatermark ?? batchWatermark
+        )
+        syncPhaseToPublishedUI()
+
+        var remainingSteps = plan.steps
+        var seedTopology: WindowTopologyFingerprint?
+        var seedClickedRef: String?
+        var seedTriggeredUI = false
+
+        if remainingSteps.isEmpty, !plan.narration.isEmpty {
+            timeline.record("assistant", plan.narration, frameID: currentFrame?.id)
+            hasCommittedAssistantNarration = true
+        }
+
+        if let doneFirst = pipelinedFirstOutcome {
+            try ensureTurnAlive(ticket: ticket, generation: generation)
+            if !hasCommittedAssistantNarration, !plan.narration.isEmpty {
+                timeline.record("assistant", plan.narration, frameID: currentFrame?.id)
+                hasCommittedAssistantNarration = true
+            }
+            remainingSteps = Array(plan.steps.dropFirst())
+            seedTopology = doneFirst.preStepTopology
+            if case .click(let clickedRef, _, _, let btn, let cnt, _) = doneFirst.step, btn == .left, cnt == 1 {
+                seedClickedRef = clickedRef.map(UIElementSnapshot.normalizeRef)
+            }
+            switch doneFirst.step {
+            case .click, .hotkey, .invokeMenu:
+                seedTriggeredUI = true
+            default:
+                seedTriggeredUI = false
+            }
+            if let pt = doneFirst.actuatedPoint {
+                lastActuatedPoint = pt
+            } else if case .openApp = doneFirst.step {
+                lastActuatedPoint = nil
+            } else if case .openURL = doneFirst.step {
+                lastActuatedPoint = nil
+            }
+            stateMachine.ledger.consecutiveStepFailures = 0
+            lastActionReceipt = doneFirst.receipt
+            timeline.record("executed", doneFirst.receipt, frameID: latestFrame?.id)
+            debugTrace.updateTurn(traceID) { trace in
+                trace.actuationTotalMs += doneFirst.durationMs
+                trace.stepTraces.append(
+                    StepTrace(
+                        index: trace.stepTraces.count + 1,
+                        summary: "\(doneFirst.step.summary) [SSE流式并行]",
+                        safetyDecision: "自动放行",
+                        durationMs: doneFirst.durationMs,
+                        result: doneFirst.receipt
+                    )
+                )
+                trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+            }
+            debugTrace.logEvent(
+                "ACTUATOR",
+                String(format: "%@ [SSE流式并行] 完成 (%.1f ms)", doneFirst.step.summary, doneFirst.durationMs)
+            )
+        }
+
         var effectiveStatus = plan.status
         let finishedAllSteps = try await runStepBatch(
-            plan.steps,
+            remainingSteps,
             planStatus: plan.status,
+            narration: plan.narration,
+            hasCommittedNarration: &hasCommittedAssistantNarration,
             effectiveStatusOut: &effectiveStatus,
             ticket: ticket,
             geometry: geometry,
             uiContext: uiContext,
             bypassFirstStepConfirm: false,
+            priorTopology: seedTopology,
+            priorClickedRef: seedClickedRef,
+            priorTriggeredUI: seedTriggeredUI,
             generation: generation,
             traceID: traceID,
             turnStartedClock: turnStartedClock
@@ -1245,7 +1959,11 @@ final class SessionController: ObservableObject {
         if finishedAllSteps {
             await advanceAfterBatch(
                 executedSteps: plan.steps,
+                semanticSteps: currentSemanticSig,
                 status: effectiveStatus,
+                narration: plan.narration,
+                uiContext: uiContext,
+                observationID: uiContext?.observationID,
                 ticket: ticket,
                 generation: generation,
                 traceID: traceID,
@@ -1257,29 +1975,63 @@ final class SessionController: ObservableObject {
     private func runStepBatch(
         _ steps: [AgentStep],
         planStatus: PlanStatus,
+        narration: String,
+        hasCommittedNarration: inout Bool,
         effectiveStatusOut: inout PlanStatus,
         ticket: ActionGate.Ticket,
         geometry: CaptureGeometry,
         uiContext: UIContextSnapshot?,
         bypassFirstStepConfirm: Bool,
+        priorTopology: WindowTopologyFingerprint? = nil,
+        priorClickedRef: String? = nil,
+        priorTriggeredUI: Bool = false,
         generation: UInt64,
         traceID: UUID?,
         turnStartedClock: ContinuousClock.Instant
     ) async throws -> Bool {
         guard !steps.isEmpty else { return true }
         referenceFrame = nil
+        var previouslyClickedRefInBatch = priorClickedRef
+        var previousStepTriggeredUI = priorTriggeredUI
+        let initialTopology = priorTopology ?? ((steps.count > 1 && useScreen)
+            ? axInspector.currentWindowTopology(geometry: geometry)
+            : nil)
 
         for (index, step) in steps.enumerated() {
             try ensureTurnAlive(ticket: ticket, generation: generation)
 
+            // Intra-Batch Window / Modal Mutation Fence:
+            // If a preceding step (including an SSE-pipelined `steps[0]`) popped up a new modal sheet/dialog or switched windows,
+            // automatically truncate any remaining steps that still target stale pre-modal `#ref`s or coordinates!
+            if (index > 0 || priorTopology != nil),
+                Self.stepDependsOnPriorViewport(step),
+                let initTopo = initialTopology,
+                let liveTopo = axInspector.currentWindowTopology(geometry: geometry),
+                (liveTopo.pid != initTopo.pid || liveTopo.modalCount > initTopo.modalCount)
+            {
+                debugTrace.logEvent(
+                    "BATCH_FENCE",
+                    "检测到步间弹出新模态框或切换窗口 (modals \(initTopo.modalCount)→\(liveTopo.modalCount))，自动截断剩余旧步骤进入重观察"
+                )
+                effectiveStatusOut = .acting
+                return true
+            }
+
             var safetyLabel = "已确认放行"
             if !(bypassFirstStepConfirm && index == 0) {
-                var safety = SafetyPolicy.evaluate(step: step, context: uiContext, mode: executionMode)
+                var safety = SafetyPolicy.evaluate(
+                    step: step,
+                    context: uiContext,
+                    mode: executionMode,
+                    priorFocusedRef: previouslyClickedRefInBatch
+                )
                 if safety == .allow {
                     safety = await actuator.dynamicSafetyRecheck(
                         for: step,
                         geometry: geometry,
-                        mode: executionMode
+                        uiContext: uiContext,
+                        mode: executionMode,
+                        priorFocusedRef: previouslyClickedRefInBatch
                     )
                 }
 
@@ -1297,13 +2049,11 @@ final class SessionController: ObservableObject {
                             trace.outcome = .completed(status: "安全策略拒绝")
                             trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
                         }
+                        debugTrace.persistSnapshotIfDebug()
                     }
                     debugTrace.logEvent("SAFETY_DENY", "\(step.summary) -> \(reason)")
                     statusMessage = reason
-                    isWorking = false
-                    turnTask = nil
-                    activeTraceID = nil
-                    canopy.setBannerState(useScreen ? .activeListening : .hidden)
+                    finishTurnAndDrainOrIdle(terminalStatus: nil)
                     return false
 
                 case .confirm(let reason):
@@ -1319,6 +2069,8 @@ final class SessionController: ObservableObject {
                     }
                     canopy.setBannerState(.awaitingConfirmation)
                     let tail = Array(steps.dropFirst(index + 1))
+                    stateMachine.enterAwaitingConfirmation(stepSummary: step.summary)
+                    syncPhaseToPublishedUI()
                     pendingGuardrail = PendingGuardrail(
                         traceID: traceID,
                         turnStartedClock: turnStartedClock,
@@ -1326,6 +2078,7 @@ final class SessionController: ObservableObject {
                         remainingSteps: tail,
                         planStatusAfterBatch: planStatus,
                         reason: reason,
+                        narration: narration,
                         ticket: ticket,
                         geometry: geometry,
                         uiContext: uiContext,
@@ -1338,7 +2091,6 @@ final class SessionController: ObservableObject {
                         }
                     }
                     debugTrace.logEvent("GUARDRAIL", "暂停等待确认：\(step.summary) (\(reason))")
-                    isWorking = false
                     turnTask = nil
                     statusMessage = "安全拦截：\(reason) → 即将执行「\(step.summary)」"
                     return false
@@ -1350,14 +2102,35 @@ final class SessionController: ObservableObject {
             setActuationPassthrough(true)
             let receiptText: String
             do {
+                let desiredFS = goalInitialFullScreen.map { !$0 }
+                let followedByType: Bool = {
+                    guard index + 1 < steps.count else { return false }
+                    if case .type = steps[index + 1] { return true }
+                    return false
+                }()
                 let execResult = try await actuator.execute(
                     step,
                     ticket: ticket,
                     gate: gate,
                     geometry: geometry,
-                    uiContext: uiContext
+                    uiContext: uiContext,
+                    desiredFullScreen: desiredFS,
+                    previouslyClickedRefInBatch: previouslyClickedRefInBatch,
+                    previousStepTriggeredUI: previousStepTriggeredUI,
+                    followedByTypeInBatch: followedByType
                 )
                 receiptText = execResult.receipt
+                if case .click(let clickedRef, _, _, let btn, let cnt, _) = step, btn == .left, cnt == 1 {
+                    previouslyClickedRefInBatch = clickedRef.map(UIElementSnapshot.normalizeRef)
+                } else {
+                    previouslyClickedRefInBatch = nil
+                }
+                switch step {
+                case .click, .hotkey, .invokeMenu:
+                    previousStepTriggeredUI = true
+                default:
+                    previousStepTriggeredUI = false
+                }
                 if let pt = execResult.actuatedPoint {
                     lastActuatedPoint = pt
                 } else if case .openApp = step {
@@ -1365,12 +2138,22 @@ final class SessionController: ObservableObject {
                 } else if case .openURL = step {
                     lastActuatedPoint = nil
                 }
-                consecutiveStepFailures = 0
-            } catch let stepErr as PlumeError where consecutiveStepFailures < 1 {
+                switch step {
+                case .wait, .move:
+                    break
+                default:
+                    await worldStateCache.bumpMutationEpoch()
+                }
+                stateMachine.ledger.consecutiveStepFailures = 0
+            } catch let stepErr as PlumeError where stateMachine.ledger.consecutiveStepFailures < 1 {
                 setActuationPassthrough(false)
-                consecutiveStepFailures += 1
+                stateMachine.ledger.consecutiveStepFailures += 1
                 let stepMs = DebugTraceStore.ms(tStep0.duration(to: .now))
                 let errReceipt = "\(step.summary) 未成功：\(stepErr.message)"
+                if !hasCommittedNarration, !narration.isEmpty {
+                    timeline.record("assistant", narration, frameID: latestFrame?.id)
+                    hasCommittedNarration = true
+                }
                 timeline.record("step_error", errReceipt, frameID: latestFrame?.id)
                 if let tid = traceID {
                     debugTrace.updateTurn(tid) { trace in
@@ -1394,9 +2177,14 @@ final class SessionController: ObservableObject {
                 throw error
             }
             setActuationPassthrough(false)
+            try ensureTurnAlive(ticket: ticket, generation: generation)
             let stepMs = DebugTraceStore.ms(tStep0.duration(to: .now))
 
             lastActionReceipt = receiptText
+            if !hasCommittedNarration, !narration.isEmpty {
+                timeline.record("assistant", narration, frameID: latestFrame?.id)
+                hasCommittedNarration = true
+            }
             timeline.record("executed", receiptText, frameID: latestFrame?.id)
 
             if let tid = traceID {
@@ -1420,56 +2208,157 @@ final class SessionController: ObservableObject {
         return true
     }
 
+    /// Unified exit funnel delegating directly to `TurnStateMachine.popQueuedFollowUpOrBecomeIdle(...)`.
+    /// Guarantees that NO queued follow-up utterance is ever orphaned when transitioning out of a turn,
+    /// while closing `TaskThread` on `.completed` and preserving open clarification state on `.needsUser`.
+    private func finishTurnAndDrainOrIdle(
+        terminalStatus: PlanStatus?,
+        assistantNarration: String = "",
+        executedSteps: [AgentStep] = [],
+        semanticSteps: [String] = []
+    ) {
+        turnTask = nil
+        activeTraceID = nil
+        if let nextQueued = stateMachine.popQueuedFollowUpOrBecomeIdle(
+            terminalStatus: terminalStatus,
+            assistantNarration: assistantNarration,
+            executedSteps: executedSteps,
+            semanticSignatures: semanticSteps
+        ) {
+            syncPhaseToPublishedUI()
+            pendingSpeechTimings = (nextQueued.speechDurationMs, nextQueued.endpointToFinalMs)
+            submitUserInstruction(
+                nextQueued.text,
+                alternatives: nextQueued.alternatives,
+                lowConfidenceSpans: nextQueued.lowConfidenceSpans,
+                isSpoken: true,
+                adoptedSpeculative: nil,
+                triggerOverride: "全双工追单队列续接"
+            )
+            return
+        }
+        syncPhaseToPublishedUI()
+        canopy.setBannerState(useScreen ? .activeListening : .hidden)
+        canopy.hidePointer()
+        triggerBackgroundWorldRefresh(debounceMs: 40)
+    }
+
+    private func tryDrainIfQueueNonEmpty(
+        executedSteps: [AgentStep],
+        semanticSteps: [String],
+        generation: UInt64,
+        traceID: UUID?,
+        turnStartedClock: ContinuousClock.Instant,
+        waitPostFrameMs: Int
+    ) async -> Bool {
+        guard stateMachine.generation == generation,
+            isSessionActive,
+            !stateMachine.ledger.queuedFollowUps.isEmpty
+        else { return false }
+
+        if waitPostFrameMs > 0 && !executedSteps.isEmpty {
+            await waitForPostActionFrame(baselineSignature: preBatchSignature, maxWaitMs: waitPostFrameMs)
+        }
+        guard stateMachine.generation == generation,
+            isSessionActive,
+            !stateMachine.ledger.queuedFollowUps.isEmpty
+        else { return false }
+
+        if let tid = traceID {
+            debugTrace.updateTurn(tid) { trace in
+                trace.outcome = .completed(status: "已完成 → 全双工续接追单")
+                trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+            }
+            debugTrace.persistSnapshotIfDebug()
+        }
+        finishTurnAndDrainOrIdle(
+            terminalStatus: .completed,
+            executedSteps: executedSteps,
+            semanticSteps: semanticSteps
+        )
+        return true
+    }
+
     private func advanceAfterBatch(
         executedSteps: [AgentStep],
+        semanticSteps: [String],
         status: PlanStatus,
+        narration: String,
+        uiContext: UIContextSnapshot?,
+        observationID: UInt64?,
         ticket: ActionGate.Ticket,
         generation: UInt64,
         traceID: UUID?,
         turnStartedClock: ContinuousClock.Instant
     ) async {
-        guard turnGeneration == generation, isSessionActive else { return }
+        guard stateMachine.generation == generation, isSessionActive else { return }
+
+        if await tryDrainIfQueueNonEmpty(
+            executedSteps: executedSteps,
+            semanticSteps: semanticSteps,
+            generation: generation,
+            traceID: traceID,
+            turnStartedClock: turnStartedClock,
+            waitPostFrameMs: 120
+        ) {
+            return
+        }
 
         switch status {
         case .acting:
             let tWait0 = ContinuousClock.now
-            await waitForPostActionFrame(maxWaitMs: 360)
+            await waitForPostActionFrame(baselineSignature: preBatchSignature, maxWaitMs: 300)
+            guard stateMachine.generation == generation, isSessionActive, gate.isValid(ticket) else { return }
             let waitMs = DebugTraceStore.ms(tWait0.duration(to: .now))
-            let newFrame = screenStream?.snapshotLatest(forceFreshEncode: false) ?? latestFrame
-            if let preSig = preBatchSignature, let postSig = newFrame?.signature, !executedSteps.isEmpty {
-                let changed = postSig.diff(from: preSig).isMaterialChange
-                if !changed {
-                    if executedSteps == lastBatchSteps {
-                        consecutiveNoEffectRepeats += 1
-                    } else {
-                        consecutiveNoEffectRepeats = 1
-                    }
-                    if consecutiveNoEffectRepeats >= 1 {
-                        timeline.record(
-                            "system_hint",
-                            "Observation: Previous action (\(executedSteps.map(\.summary).joined(separator: ", "))) produced NO visual change on the Primary Display. Do NOT repeat the same action—switch strategy (e.g. open_app for a secondary-screen browser, open_url, or click a different #ref).",
-                            frameID: newFrame?.id
-                        )
-                    }
-                } else {
-                    consecutiveNoEffectRepeats = 0
-                }
+            if await tryDrainIfQueueNonEmpty(
+                executedSteps: executedSteps,
+                semanticSteps: semanticSteps,
+                generation: generation,
+                traceID: traceID,
+                turnStartedClock: turnStartedClock,
+                waitPostFrameMs: 0
+            ) {
+                return
             }
-            if !executedSteps.isEmpty {
-                let priorMatch = recentExecutedBatches.suffix(4).contains(executedSteps)
-                recentExecutedBatches.append(executedSteps)
-                if recentExecutedBatches.count > 8 {
-                    recentExecutedBatches.removeFirst(recentExecutedBatches.count - 8)
-                }
-                if priorMatch && !Self.isRepeatableNavigationBatch(executedSteps) {
-                    timeline.record(
-                        "system_hint",
-                        "Observation: You already executed (\(executedSteps.map(\.summary).joined(separator: ", "))) recently during this instruction. Do NOT cycle back to the same shortcut/click—choose a different #ref, use single-shot shortcuts (e.g. command+p / command+shift+p), or set status=needs_user.",
-                        frameID: newFrame?.id
-                    )
-                }
+
+            let newFrame = screenStream?.snapshotIfChangedOrStale(cachedFrame: latestFrame) ?? latestFrame
+            if let nf = newFrame {
+                latestFrame = nf
+                observedFrameCount = nf.id
             }
-            lastBatchSteps = executedSteps
+            let diffMetrics = (preBatchSignature != nil && newFrame?.signature != nil && !executedSteps.isEmpty)
+                ? newFrame!.signature.diff(from: preBatchSignature!)
+                : nil
+            let changed: Bool? = diffMetrics?.isMaterialChange
+
+            // Pre-launch single-flight background perception immediately upon waking so the continuation turn hits in-flight cache!
+            if useScreen {
+                triggerBackgroundWorldRefresh(debounceMs: 0)
+            }
+
+            let priorMatch = stateMachine.recordExecutedBatch(
+                steps: executedSteps,
+                semanticSignatures: semanticSteps,
+                hadMaterialVisualChange: changed
+            )
+            if let diffMetrics, diffMetrics.regime == .none {
+                timeline.markLatestExecutedStepsAsNoResponse(count: executedSteps.count)
+            }
+            if changed == false && stateMachine.ledger.consecutiveNoEffectRepeats >= 1 {
+                timeline.record(
+                    "system_hint",
+                    "Observation: Previous action (\(executedSteps.map(\.summary).joined(separator: ", "))) produced NO visual change on the Primary Display. Do NOT repeat the same action—switch strategy (e.g. invoke_menu, open_app, open_url, or click a different #ref).",
+                    frameID: newFrame?.id
+                )
+            }
+            if priorMatch && !Self.isRepeatableNavigationBatch(executedSteps) {
+                timeline.record(
+                    "system_hint",
+                    "Observation: You already executed (\(executedSteps.map(\.summary).joined(separator: ", "))) recently during this instruction. Do NOT cycle back to the same shortcut/click—choose invoke_menu, a different #ref, or set status=needs_user.",
+                    frameID: newFrame?.id
+                )
+            }
+
             if let tid = traceID {
                 debugTrace.updateTurn(tid) { trace in
                     trace.postActionWaitMs = waitMs
@@ -1478,12 +2367,53 @@ final class SessionController: ObservableObject {
                 }
                 debugTrace.persistSnapshotIfDebug()
             }
-            guard turnGeneration == generation, isSessionActive, gate.isValid(ticket) else { return }
+            guard stateMachine.generation == generation, isSessionActive, gate.isValid(ticket) else { return }
             turnTask = nil
             activeTraceID = nil
-            scheduleDecisionTurn(trigger: "自动续步 (acting)")
+            let nextGen = stateMachine.beginContinuationTurn()
+            syncPhaseToPublishedUI()
+            scheduleDecisionTurn(generation: nextGen, trigger: "自动续步 (acting)")
 
         case .waiting:
+            if await tryDrainIfQueueNonEmpty(
+                executedSteps: executedSteps,
+                semanticSteps: semanticSteps,
+                generation: generation,
+                traceID: traceID,
+                turnStartedClock: turnStartedClock,
+                waitPostFrameMs: 0
+            ) {
+                return
+            }
+
+            // Monotonic `FrameWatermark` check: if a material visual transition ALREADY occurred while `runStepBatch`
+            // (e.g. `open_url` + `wait(800ms)`) was mid-flight, wake immediately instead of sleeping for 5 seconds!
+            if let latestSnap = screenStream?.snapshotIfChangedOrStale(cachedFrame: latestFrame) {
+                latestFrame = latestSnap
+            }
+            if let wm = preBatchWatermark,
+                wm.hasMaterialChangeOccurred(latestFrameID: latestFrame?.id, latestSignature: latestFrame?.signature)
+            {
+                if let tid = traceID {
+                    debugTrace.updateTurn(tid) { trace in
+                        trace.outcome = .completed(status: "waiting 期间画面已就绪 → 立即续步")
+                        trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+                    }
+                    debugTrace.persistSnapshotIfDebug()
+                }
+                debugTrace.logEvent(
+                    "WAITING_WAKE",
+                    "批次执行期间主屏已发生实质变化 (watermark #\(wm.frameID) → #\(latestFrame?.id ?? 0))，零等待立即续步"
+                )
+                guard stateMachine.generation == generation, isSessionActive, gate.isValid(ticket) else { return }
+                turnTask = nil
+                activeTraceID = nil
+                let nextGen = stateMachine.beginContinuationTurn()
+                syncPhaseToPublishedUI()
+                scheduleDecisionTurn(generation: nextGen, trigger: "等待期间画面已就绪 (waiting→wake)")
+                return
+            }
+
             if let tid = traceID {
                 debugTrace.updateTurn(tid) { trace in
                     trace.outcome = .completed(status: "waiting (等待主屏变化)")
@@ -1491,78 +2421,120 @@ final class SessionController: ObservableObject {
                 }
                 debugTrace.persistSnapshotIfDebug()
             }
-            isWorking = false
             turnTask = nil
             activeTraceID = nil
-            awaitingScreenChange = true
+            stateMachine.enterAwaitingVisualChange(watermark: preBatchWatermark)
+            syncPhaseToPublishedUI()
             canopy.setBannerState(useScreen ? .activeListening : .hidden)
             canopy.hidePointer()
             waitFallbackTask?.cancel()
             waitFallbackTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.isSessionActive,
-                    self.turnGeneration == generation, self.awaitingScreenChange, !self.isWorking
+                    self.stateMachine.generation == generation,
+                    self.stateMachine.phase.isAwaitingVisualChange
                 else { return }
-                self.awaitingScreenChange = false
-                self.scheduleDecisionTurn(trigger: "等待超时复查 (waiting)")
+                let gen = self.stateMachine.beginContinuationTurn()
+                self.syncPhaseToPublishedUI()
+                self.scheduleDecisionTurn(generation: gen, trigger: "等待超时复查 (waiting)")
             }
 
         case .completed:
-            // Engine-level closed-loop outcome verification:
-            // If an interactive UI mutation (e.g. click, drag, type) was optimistically marked `completed`
-            // yet produced ZERO localized screen feedback within 240ms, automatically run 1 fast verification turn
-            // (with the magenta `⊕` reticle showing where the pointer landed) instead of silently succeeding on a dead click.
-            let canVerifyTurnLimit = (maxTurnsPerInstruction == 0 || turnsUsedForInstruction < maxTurnsPerInstruction)
+            let canVerifyTurnLimit = (maxTurnsPerInstruction == 0 || stateMachine.ledger.turnsUsed < maxTurnsPerInstruction)
             if useScreen,
-                completedNoOpVerifyCount < 1,
+                stateMachine.ledger.completedNoOpVerifyCount < 1,
                 canVerifyTurnLimit,
                 Self.shouldVerifyCompletedOutcome(steps: executedSteps)
             {
+                stateMachine.enterVerifyingOutcome(observationID: observationID)
+                syncPhaseToPublishedUI()
                 let tWait0 = ContinuousClock.now
-                await waitForPostActionFrame(maxWaitMs: 240)
+                await waitForPostActionFrame(baselineSignature: preBatchSignature, maxWaitMs: 280)
+                guard stateMachine.generation == generation, isSessionActive, gate.isValid(ticket) else { return }
                 let waitMs = DebugTraceStore.ms(tWait0.duration(to: .now))
-                let postFrame = screenStream?.snapshotLatest(forceFreshEncode: false) ?? latestFrame
-                if let preSig = preBatchSignature,
-                    let postSig = postFrame?.signature,
-                    !postSig.diff(from: preSig).hasAnyLocalizedFeedback
-                {
-                    completedNoOpVerifyCount += 1
-                    lastBatchSteps = executedSteps
-                    recentExecutedBatches.append(executedSteps)
-                    if recentExecutedBatches.count > 8 {
-                        recentExecutedBatches.removeFirst(recentExecutedBatches.count - 8)
-                    }
-                    timeline.record(
-                        "system_hint",
-                        "Observation: Previous action (\(executedSteps.map(\.summary).joined(separator: ", "))) produced ZERO pixel change on the Primary Display—the UI did NOT respond (check the magenta ⊕ reticle on the screenshot for where your pointer landed). Do NOT return empty steps claiming completion: execute an alternative #ref, double-click (count=2), keyboard shortcut, or set status=needs_user if no suitable control is visible.",
-                        frameID: postFrame?.id
-                    )
-                    if let tid = traceID {
-                        debugTrace.updateTurn(tid) { trace in
-                            trace.postActionWaitMs = waitMs
-                            trace.outcome = .completed(status: "completed 无画面响应 → 闭环复核")
-                            trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
-                        }
-                        debugTrace.persistSnapshotIfDebug()
-                    }
+                if await tryDrainIfQueueNonEmpty(
+                    executedSteps: executedSteps,
+                    semanticSteps: semanticSteps,
+                    generation: generation,
+                    traceID: traceID,
+                    turnStartedClock: turnStartedClock,
+                    waitPostFrameMs: 0
+                ) {
+                    return
+                }
+
+                let postFrame = screenStream?.snapshotIfChangedOrStale(cachedFrame: latestFrame) ?? latestFrame
+                if let pf = postFrame {
+                    latestFrame = pf
+                    observedFrameCount = pf.id
+                }
+                let liveGeo = PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
+                let preFS = uiContext?.isFullScreen
+                let liveFS = axInspector.currentPrimaryWindowFullScreen(geometry: liveGeo)
+                let fullScreenStateChanged = (preFS != nil && liveFS != nil && preFS != liveFS)
+
+                if fullScreenStateChanged {
+                    // macOS Full-Screen Space slide animation takes ~750ms; since WindowServer `AXFullScreen` already flipped,
+                    // let the Space transition settle instead of firing a spurious dead-action retry that would bounce it back!
+                    try? await Task.sleep(for: .milliseconds(450))
+                    await worldStateCache.bumpMutationEpoch()
                     debugTrace.logEvent(
                         "CLOSED_LOOP",
-                        "completed 动作在 \(Int(waitMs))ms 内未产生任何画面反馈，自动触发 1 次闭环核验：\(executedSteps.map(\.summary).joined(separator: ", "))"
+                        "窗口原生全屏状态已完成切换 (\(preFS!) → \(liveFS!))，跳过无响应复核"
                     )
-                    guard turnGeneration == generation, isSessionActive, gate.isValid(ticket) else { return }
-                    turnTask = nil
-                    activeTraceID = nil
-                    scheduleDecisionTurn(trigger: "闭环无响应复核 (completed→verify)")
-                    return
-                } else if let tid = traceID {
-                    debugTrace.updateTurn(tid) { trace in
-                        trace.postActionWaitMs = waitMs
+                } else if let preSig = preBatchSignature, let postSig = postFrame?.signature {
+                    let regime = postSig.diff(from: preSig).regime
+                    let needsMicroStateCheck = (regime == .microHighlightOnly)
+                        && Self.requiresStructuralTransitionVerification(steps: executedSteps, uiContext: uiContext)
+
+                    if regime == .none || needsMicroStateCheck {
+                        stateMachine.recordClosedLoopVerification(
+                            steps: executedSteps,
+                            semanticSignatures: semanticSteps,
+                            regime: regime
+                        )
+                        let stepList = executedSteps.map(\.summary).joined(separator: ", ")
+                        let hintText: String
+                        let statusTag: String
+                        let triggerTag: String
+                        if regime == .none {
+                            timeline.markLatestExecutedStepsAsNoResponse(count: executedSteps.count)
+                            hintText = "Observation: Previous action (\(stepList)) produced ZERO pixel change on the Primary Display—the UI did NOT respond (check the magenta ⊕ reticle on the screenshot). Do NOT repeat the identical dead action or return empty steps claiming completion: use invoke_menu, a different #ref, keyboard shortcut, or status=needs_user."
+                            statusTag = "completed 无画面响应 → 闭环复核"
+                            triggerTag = "闭环无响应复核 (completed→verify)"
+                        } else {
+                            hintText = "Observation: Previous single-click (\(stepList)) only produced a minor row/item selection highlight (<1.8% screen area) without a structural UI transition. Inspect the live screenshot: if the user's goal is already satisfied, return status=\"completed\" with steps=[]; if single-click only selected the item without opening/playing/activating it, execute double-click (count=2), Enter, or the dedicated action button."
+                            statusTag = "completed 仅微高亮 → 状态核验"
+                            triggerTag = "微高亮状态核验 (completed→verify)"
+                        }
+                        timeline.record("system_hint", hintText, frameID: postFrame?.id)
+                        if let tid = traceID {
+                            debugTrace.updateTurn(tid) { trace in
+                                trace.postActionWaitMs = waitMs
+                                trace.outcome = .completed(status: statusTag)
+                                trace.totalWallMs = DebugTraceStore.ms(turnStartedClock.duration(to: .now))
+                            }
+                            debugTrace.persistSnapshotIfDebug()
+                        }
+                        debugTrace.logEvent(
+                            "CLOSED_LOOP",
+                            "\(statusTag) (\(Int(waitMs))ms)：\(stepList)"
+                        )
+                        guard stateMachine.generation == generation, isSessionActive, gate.isValid(ticket) else { return }
+                        turnTask = nil
+                        activeTraceID = nil
+                        let nextGen = stateMachine.beginContinuationTurn()
+                        syncPhaseToPublishedUI()
+                        scheduleDecisionTurn(generation: nextGen, trigger: triggerTag)
+                        return
+                    } else if let tid = traceID {
+                        debugTrace.updateTurn(tid) { trace in
+                            trace.postActionWaitMs = waitMs
+                        }
                     }
                 }
             }
 
-            lastBatchSteps = executedSteps
-            consecutiveNoEffectRepeats = 0
             if let tid = traceID {
                 debugTrace.updateTurn(tid) { trace in
                     trace.outcome = .completed(status: status.rawValue)
@@ -1570,16 +2542,14 @@ final class SessionController: ObservableObject {
                 }
                 debugTrace.persistSnapshotIfDebug()
             }
-            isWorking = false
-            turnTask = nil
-            activeTraceID = nil
-            awaitingScreenChange = false
-            canopy.setBannerState(useScreen ? .activeListening : .hidden)
-            canopy.hidePointer()
+            finishTurnAndDrainOrIdle(
+                terminalStatus: .completed,
+                assistantNarration: narration,
+                executedSteps: executedSteps,
+                semanticSteps: semanticSteps
+            )
 
         case .needsUser:
-            lastBatchSteps = executedSteps
-            consecutiveNoEffectRepeats = 0
             if let tid = traceID {
                 debugTrace.updateTurn(tid) { trace in
                     trace.outcome = .completed(status: status.rawValue)
@@ -1587,24 +2557,37 @@ final class SessionController: ObservableObject {
                 }
                 debugTrace.persistSnapshotIfDebug()
             }
-            isWorking = false
-            turnTask = nil
-            activeTraceID = nil
-            awaitingScreenChange = false
-            canopy.setBannerState(useScreen ? .activeListening : .hidden)
-            canopy.hidePointer()
+            finishTurnAndDrainOrIdle(
+                terminalStatus: .needsUser,
+                assistantNarration: narration,
+                executedSteps: executedSteps,
+                semanticSteps: semanticSteps
+            )
         }
     }
 
-    private func waitForPostActionFrame(maxWaitMs: Int) async {
-        let beforeID = latestFrame?.id
-        try? await Task.sleep(for: .milliseconds(95))
-        if latestFrame?.id != beforeID {
-            return
+    private func waitForPostActionFrame(
+        baselineSignature: LumaSignature? = nil,
+        maxWaitMs: Int
+    ) async {
+        let beforeRawSig = baselineSignature ?? screenStream?.latestRawSignature() ?? latestFrame?.signature
+        try? await Task.sleep(for: .milliseconds(24))
+        if let liveRaw = screenStream?.latestRawSignature() ?? latestFrame?.signature {
+            if let base = beforeRawSig {
+                if liveRaw.diff(from: base).hasAnyLocalizedFeedback {
+                    return
+                }
+            } else {
+                return
+            }
         }
+        postActionWakeBaselineSignature = beforeRawSig
+        awaitingPostActionLumaFlag.replace(true)
         let timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(max(40, maxWaitMs - 95)))
+            try? await Task.sleep(for: .milliseconds(max(25, maxWaitMs - 24)))
             if let waiter = self?.postActionWakeContinuation {
+                self?.awaitingPostActionLumaFlag.replace(false)
+                self?.postActionWakeBaselineSignature = nil
                 self?.postActionWakeContinuation = nil
                 waiter.resume()
             }
@@ -1612,12 +2595,14 @@ final class SessionController: ObservableObject {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             self.postActionWakeContinuation = cont
         }
+        awaitingPostActionLumaFlag.replace(false)
+        postActionWakeBaselineSignature = nil
         timeoutTask.cancel()
     }
 
     private func ensureTurnAlive(ticket: ActionGate.Ticket, generation: UInt64) throws {
         try Task.checkCancellation()
-        guard isSessionActive, turnGeneration == generation, gate.isValid(ticket) else {
+        guard isSessionActive, stateMachine.generation == generation, gate.isValid(ticket) else {
             throw CancellationError()
         }
     }
@@ -1628,14 +2613,9 @@ final class SessionController: ObservableObject {
         traceID: UUID?,
         turnStartedClock: ContinuousClock.Instant
     ) {
-        guard turnGeneration == generation, isSessionActive else { return }
+        guard stateMachine.generation == generation, isSessionActive else { return }
         Stage.record(.modelTurnFailed)
         setActuationPassthrough(false)
-        isWorking = false
-        turnTask = nil
-        activeTraceID = nil
-        canopy.setBannerState(useScreen ? .activeListening : .hidden)
-        canopy.hidePointer()
         statusMessage = error.localizedDescription
         timeline.record("error", error.localizedDescription, frameID: latestFrame?.id)
         if let tid = traceID {
@@ -1646,9 +2626,24 @@ final class SessionController: ObservableObject {
             debugTrace.persistSnapshotIfDebug()
         }
         debugTrace.logEvent("ERROR", error.localizedDescription)
+        finishTurnAndDrainOrIdle(terminalStatus: nil)
     }
 
     // MARK: - Helpers
+
+    nonisolated private static func stepDependsOnPriorViewport(_ step: AgentStep) -> Bool {
+        switch step {
+        case .click(let ref, let x, let y, _, _, _),
+            .move(let ref, let x, let y),
+            .scroll(let ref, let x, let y, _, _),
+            .type(_, let ref, let x, let y, _, _):
+            return ref != nil || (x != nil && y != nil)
+        case .drag:
+            return true
+        case .hotkey, .invokeMenu, .openApp, .openURL, .wait:
+            return false
+        }
+    }
 
     nonisolated private static func isRepeatableNavigationBatch(_ steps: [AgentStep]) -> Bool {
         !steps.isEmpty && steps.allSatisfy { step in
@@ -1656,11 +2651,7 @@ final class SessionController: ObservableObject {
             case .scroll, .wait:
                 return true
             case .hotkey(let key, let mods):
-                return mods.isEmpty && [
-                    "up", "down", "left", "right",
-                    "arrowup", "arrowdown", "arrowleft", "arrowright",
-                    "pagedown", "pageup",
-                ].contains(key.lowercased())
+                return mods.isEmpty && ["pagedown", "pageup"].contains(key.lowercased())
             default:
                 return false
             }
@@ -1671,12 +2662,11 @@ final class SessionController: ObservableObject {
         guard !steps.isEmpty else { return false }
         return steps.contains { step in
             switch step {
-            case .click, .drag, .scroll, .type, .openApp, .openURL:
+            case .click, .drag, .scroll, .type, .invokeMenu, .openApp, .openURL:
                 return true
             case .hotkey(let key, let mods):
-                let k = key.lowercased()
-                // Clipboard copy or app/window hide/quit shortcuts need not trigger visual verification
-                if mods.contains(.command) && ["c", "q", "h", "m"].contains(k) {
+                // Pure clipboard copy (`⌘C`) is the only standard shortcut with zero expected pixel mutation
+                if Set(mods) == [.command] && key.lowercased() == "c" {
                     return false
                 }
                 return true
@@ -1684,6 +2674,30 @@ final class SessionController: ObservableObject {
                 return false
             }
         }
+    }
+
+    /// Returns `true` when the batch's terminal action is a single left-click on a list/row/tree/text item or raw coordinate,
+    /// where a `<1.8%` `.microHighlightOnly` feedback may represent mere row selection rather than the intended state transition.
+    nonisolated private static func requiresStructuralTransitionVerification(
+        steps: [AgentStep],
+        uiContext: UIContextSnapshot?
+    ) -> Bool {
+        guard let last = steps.last,
+            case .click(let ref, _, _, let button, let count, let modifiers) = last,
+            button == .left,
+            count == 1,
+            modifiers.isEmpty
+        else {
+            return false
+        }
+        guard let ref else {
+            // Raw (x,y) coordinate single-click on a custom/canvas surface
+            return true
+        }
+        guard let role = uiContext?.element(forRef: ref)?.role.lowercased() else {
+            return false
+        }
+        return ["row", "treeitem", "cell", "text", "statictext", "group"].contains(role)
     }
 
     private static func annotationForStep(

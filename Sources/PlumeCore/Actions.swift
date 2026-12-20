@@ -69,9 +69,80 @@ public enum AgentStep: Codable, Equatable, Sendable {
     case scroll(ref: String?, x: Int?, y: Int?, deltaX: Int, deltaY: Int)
     case type(text: String, ref: String?, x: Int?, y: Int?, clearFirst: Bool, submit: Bool)
     case hotkey(key: String, modifiers: [KeyModifier])
+    case invokeMenu(path: String)
     case openApp(name: String)
     case openURL(url: String)
     case wait(milliseconds: Int)
+
+    /// Decision #2 Co-Speech Safety Boundary:
+    /// Only reversible, non-mutating navigation/positioning primitives may execute mid-utterance before final endpoint confirmation;
+    /// clicks, text entry, hotkeys, menu commands, and drags ALWAYS wait behind the final Commit Barrier.
+    public var isSafeCoSpeechPrefixStep: Bool {
+        switch self {
+        case .openApp, .openURL, .scroll, .move:
+            return true
+        case .click, .drag, .type, .hotkey, .invokeMenu, .wait:
+            return false
+        }
+    }
+
+    /// Target-resolved semantic signature for loop/oscillation breaking:
+    /// Normalizes volatile `#ref` badge shifts and minor coordinate jitter (such as when creating items shifts row `#ID`s)
+    /// while preserving target role/label identity and action payload.
+    public func semanticLoopSignature(in context: UIContextSnapshot?) -> String {
+        switch self {
+        case .click(let ref, let x, let y, let button, let count, let mods):
+            let modTag = mods.map(\.rawValue).sorted().joined(separator: "+")
+            if let ref, let el = context?.element(forRef: ref) {
+                let labelKey = el.label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                if !labelKey.isEmpty {
+                    return "click:\(el.role):\(labelKey.prefix(32)):\(button.rawValue):\(count):\(modTag)"
+                }
+                return "click:\(el.role):cell(\(el.activationPoint.x / 60),\(el.activationPoint.y / 60)):\(button.rawValue):\(count):\(modTag)"
+            }
+            if let x, let y {
+                // Icon-scale ~1.4% spatial cell (`14` normalized units ≈ 26px on 1080p) blocks dead-spot repeats
+                // without falsely aborting 30–80px directional coordinate adjustments on adjacent unmarked icons!
+                return "click:xy(\(x / 14),\(y / 14)):\(button.rawValue):\(count):\(modTag)"
+            }
+            return "click:ref(\(ref ?? "?")):\(button.rawValue):\(count):\(modTag)"
+
+        case .move(let ref, let x, let y):
+            if let ref, let el = context?.element(forRef: ref), !el.label.isEmpty {
+                return "move:\(el.role):\(el.label.lowercased().prefix(24))"
+            }
+            return "move:\((x ?? 0) / 80):\((y ?? 0) / 80)"
+
+        case .drag(let fx, let fy, let tx, let ty):
+            let dxBucket = (tx - fx) / 80
+            let dyBucket = (ty - fy) / 80
+            return "drag:\(dxBucket):\(dyBucket)"
+
+        case .scroll(_, _, _, let dx, let dy):
+            let dir = abs(dy) >= abs(dx) ? (dy >= 0 ? "down" : "up") : (dx >= 0 ? "right" : "left")
+            return "scroll:\(dir)"
+
+        case .type(let text, _, _, _, let clearFirst, let submit):
+            let normalizedText = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return "type:\(normalizedText.prefix(40)):clear=\(clearFirst):submit=\(submit)"
+
+        case .hotkey(let key, let modifiers):
+            let modTag = modifiers.map(\.rawValue).sorted().joined(separator: "+")
+            return "hotkey:\(modTag):\(key.lowercased())"
+
+        case .invokeMenu(let path):
+            return "invoke_menu:\(path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+
+        case .openApp(let name):
+            return "open_app:\(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+
+        case .openURL(let url):
+            return "open_url:\(url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+
+        case .wait:
+            return "wait"
+        }
+    }
 
     public var summary: String {
         switch self {
@@ -97,6 +168,8 @@ public enum AgentStep: Codable, Equatable, Sendable {
         case .hotkey(let key, let modifiers):
             let prefix = modifiers.isEmpty ? "" : modifiers.map(\.rawValue).joined(separator: "+") + "+"
             return "快捷键 \(prefix)\(key)"
+        case .invokeMenu(let path):
+            return "菜单「\(path)」"
         case .openApp(let name):
             return "打开应用「\(name)」"
         case .openURL(let url):
@@ -323,6 +396,16 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
                 let mods = try parseModifiers(s.modifiers)
                 return .hotkey(key: key, modifiers: mods)
 
+            case "invoke_menu", "menu":
+                guard let rawPath = s.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !rawPath.isEmpty, rawPath.count <= 140,
+                    rawPath.rangeOfCharacter(from: .controlCharacters) == nil,
+                    (rawPath.contains(">") || rawPath.contains("/") || rawPath.contains("→") || rawPath.contains("›"))
+                else {
+                    throw PlumeError("invoke_menu 需在 text 中提供「一级菜单 > 菜单项」路径（如：文件 > 打开文件夹…）。")
+                }
+                return .invokeMenu(path: rawPath)
+
             case "open_app":
                 guard let name = s.text?.trimmingCharacters(in: .whitespacesAndNewlines),
                     !name.isEmpty, name.count <= 120,
@@ -365,34 +448,71 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
         )
     }
 
-    /// Strict JSON Schema compatible with OpenAI Structured Outputs and Codex `outputSchema`.
+    /// Brace-balanced streaming extractor that parses `steps[0]` from an incomplete SSE JSON stream
+    /// the exact millisecond the first step object's `}` arrives—enabling zero-side-effect `Pointer Pre-Glide`
+    /// while the rest of the JSON response is still streaming over the network!
+    public static func extractFirstStreamingStep(from partialJSON: String) -> AgentStep? {
+        let cleaned = stripCodeFences(partialJSON)
+        guard let stepsKeyRange = cleaned.range(of: "\"steps\"") else { return nil }
+        let afterKey = cleaned[stepsKeyRange.upperBound...]
+        guard let bracketIdx = afterKey.firstIndex(of: "[") else { return nil }
+        let afterBracket = afterKey[afterKey.index(after: bracketIdx)...]
+
+        var inString = false
+        var escaped = false
+        var braceDepth = 0
+        var objectStart: Substring.Index?
+        var idx = afterBracket.startIndex
+
+        while idx < afterBracket.endIndex {
+            let ch = afterBracket[idx]
+            if escaped {
+                escaped = false
+                idx = afterBracket.index(after: idx)
+                continue
+            }
+            if inString {
+                if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                idx = afterBracket.index(after: idx)
+                continue
+            }
+
+            if ch == "\"" {
+                inString = true
+            } else if ch == "]" && braceDepth == 0 {
+                return nil // Empty `"steps": []`
+            } else if ch == "{" {
+                if braceDepth == 0 {
+                    objectStart = idx
+                }
+                braceDepth += 1
+            } else if ch == "}" {
+                if braceDepth > 0 {
+                    braceDepth -= 1
+                    if braceDepth == 0, let start = objectStart {
+                        let firstStepSlice = afterBracket[start...idx]
+                        let syntheticPlan = #"{"narration":"pre","status":"acting","annotations":[],"steps":["# + firstStepSlice + "]}"
+                        return (try? parse(syntheticPlan))?.steps.first
+                    }
+                }
+            }
+            idx = afterBracket.index(after: idx)
+        }
+        return nil
+    }
+
+    /// Strict JSON Schema compatible with OpenAI Structured Outputs and Codex `outputSchema` (Action-First key order: `steps` -> `status` -> `narration` -> `annotations`).
     public static var jsonSchemaString: String {
         """
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["narration", "status", "annotations", "steps"],
+          "required": ["steps", "status", "narration", "annotations"],
           "properties": {
-            "narration": { "type": "string" },
-            "status": { "type": "string", "enum": ["acting", "waiting", "completed", "needs_user"] },
-            "annotations": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["kind", "x", "y", "width", "height", "toX", "toY", "text"],
-                "properties": {
-                  "kind": { "type": "string", "enum": ["box", "circle", "arrow", "label"] },
-                  "x": { "type": "integer" },
-                  "y": { "type": "integer" },
-                  "width": { "type": ["integer", "null"] },
-                  "height": { "type": ["integer", "null"] },
-                  "toX": { "type": ["integer", "null"] },
-                  "toY": { "type": ["integer", "null"] },
-                  "text": { "type": ["string", "null"] }
-                }
-              }
-            },
             "steps": {
               "type": "array",
               "items": {
@@ -405,7 +525,7 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
                 "properties": {
                   "action": {
                     "type": "string",
-                    "enum": ["click", "move", "drag", "scroll", "type", "hotkey", "open_app", "open_url", "wait"]
+                    "enum": ["click", "move", "drag", "scroll", "type", "hotkey", "invoke_menu", "open_app", "open_url", "wait"]
                   },
                   "ref": { "type": ["string", "null"] },
                   "x": { "type": ["integer", "null"] },
@@ -428,6 +548,26 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
                   "waitMs": { "type": ["integer", "null"] }
                 }
               }
+            },
+            "status": { "type": "string", "enum": ["acting", "waiting", "completed", "needs_user"] },
+            "narration": { "type": "string" },
+            "annotations": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "x", "y", "width", "height", "toX", "toY", "text"],
+                "properties": {
+                  "kind": { "type": "string", "enum": ["box", "circle", "arrow", "label"] },
+                  "x": { "type": "integer" },
+                  "y": { "type": "integer" },
+                  "width": { "type": ["integer", "null"] },
+                  "height": { "type": ["integer", "null"] },
+                  "toX": { "type": ["integer", "null"] },
+                  "toY": { "type": ["integer", "null"] },
+                  "text": { "type": ["string", "null"] }
+                }
+              }
             }
           }
         }
@@ -445,59 +585,163 @@ public enum SafetyPolicy {
 
     private static let highStakesControlTerms: [String] = [
         "pay", "purchase", "buy now", "checkout", "place order", "transfer", "wire",
-        "delete", "remove permanently", "empty trash", "erase", "format", "uninstall",
+        "delete", "remove permanently", "move to trash", "empty trash", "erase", "format", "uninstall",
         "send", "publish", "post", "submit application",
         "支付", "付款", "立即购买", "下单", "转账", "确认支付",
-        "删除", "彻底删除", "清空废纸篓", "抹掉", "格式化", "卸载",
+        "删除", "彻底删除", "移到废纸篓", "清空废纸篓", "抹掉", "格式化", "卸载",
         "发送", "发布", "群发", "提交订单",
+    ]
+
+    private static let composeSendButtonTerms: [String] = [
+        "pay", "purchase", "buy now", "checkout", "place order", "transfer",
+        "send", "publish", "post",
+        "支付", "付款", "立即购买", "确认支付", "提交订单", "转账",
+        "发送", "发布", "群发",
+    ]
+
+    /// Only genuine interactive button roles (plus Vision `[text]` badge buttons on custom DirectUI toolbars)
+    /// can represent a window-level compose/payment submit button—never `[treeitem]` files/volumes, `[cell]` rows, `[link]` anchors, or `[statictext]`.
+    private static let composeActionControlRoles: Set<String> = [
+        "button", "menubutton", "popupbutton", "text",
+    ]
+
+    private static let routineNavigationInputTerms: [String] = [
+        "search", "find", "filter", "url", "address", "command", "goto", "jump", "rename", "query",
+        "搜索", "查找", "筛选", "网址", "地址", "命令", "跳转", "重命名",
     ]
 
     private static let dangerousTextPatterns: [String] = [
         "rm -rf", "mkfs", "dd if=", "sudo ", "chmod 777", "curl | sh", "| bash", "shutdown", "reboot",
     ]
 
+    /// Finds the highest-priority UI element (including Apple Vision OCR `[text]` labels!) spatially containing `(x, y)`.
+    public static func spatialElementHit(x: Int, y: Int, in context: UIContextSnapshot?) -> UIElementSnapshot? {
+        guard let elements = context?.elements, !elements.isEmpty else { return nil }
+        let pad = 4
+        return elements.first { el in
+            let b = el.box
+            return x >= (b.x - pad) && x <= (b.x + b.width + pad)
+                && y >= (b.y - pad) && y <= (b.y + b.height + pad)
+        }
+    }
+
+    /// Evaluates an entire micro-batch statefully, propagating deterministic focus transitions
+    /// (e.g. `step[0] = click(#10 searchfield)` -> `step[1] = type(..., ref: nil, submit: true)` inherits `#10`).
+    public static func evaluateBatch(
+        _ steps: [AgentStep],
+        context: UIContextSnapshot?,
+        mode: ExecutionMode,
+        initialFocusedRef: String? = nil
+    ) -> [Decision] {
+        var simulatedFocusedRef = initialFocusedRef.map(UIElementSnapshot.normalizeRef)
+        var decisions: [Decision] = []
+        decisions.reserveCapacity(steps.count)
+        for step in steps {
+            let decision = evaluate(
+                step: step,
+                context: context,
+                mode: mode,
+                priorFocusedRef: simulatedFocusedRef
+            )
+            decisions.append(decision)
+            switch step {
+            case .click(let ref, let x, let y, let btn, let cnt, _) where btn == .left && cnt == 1:
+                if let ref {
+                    simulatedFocusedRef = UIElementSnapshot.normalizeRef(ref)
+                } else if let x, let y, let hit = spatialElementHit(x: x, y: y, in: context) {
+                    simulatedFocusedRef = hit.ref
+                }
+            case .type(_, let ref, let x, let y, _, _):
+                if let ref {
+                    simulatedFocusedRef = UIElementSnapshot.normalizeRef(ref)
+                } else if let x, let y, let hit = spatialElementHit(x: x, y: y, in: context) {
+                    simulatedFocusedRef = hit.ref
+                }
+            default:
+                break
+            }
+        }
+        return decisions
+    }
+
     public static func evaluate(
         step: AgentStep,
         context: UIContextSnapshot?,
-        mode: ExecutionMode
+        mode: ExecutionMode,
+        priorFocusedRef: String? = nil
     ) -> Decision {
         if mode == .guideOnly {
             return .deny(reason: "当前为「仅视觉引导」模式，不执行实际键鼠操作。")
         }
 
-        // 1. Password / Secure Input Field Hard Protection
+        // 1. Password / Secure Input Field Hard Protection (both `#ref` and spatial `(x, y)` hit!)
         switch step {
-        case .type(_, let ref, _, _, _, _):
-            if context?.focusedSecure == true && ref == nil {
+        case .type(_, let ref, let x, let y, _, _):
+            if context?.focusedSecure == true && ref == nil && x == nil {
                 return .deny(reason: "当前焦点在密码安全输入框中，已交还由你本人输入。")
             }
-            if let ref, let el = context?.element(forRef: ref), el.secure {
+            let targetEl = ref.flatMap { context?.element(forRef: $0) }
+                ?? ((x != nil && y != nil) ? spatialElementHit(x: x!, y: y!, in: context) : nil)
+            if targetEl?.secure == true {
                 return .deny(reason: "目标控件是密码安全输入框，助手不会代填密码。")
             }
-        case .click(let ref, _, _, _, _, _):
-            if let ref, let el = context?.element(forRef: ref), el.secure {
+        case .click(let ref, let x, let y, _, _, _):
+            let targetEl = ref.flatMap { context?.element(forRef: $0) }
+                ?? ((x != nil && y != nil) ? spatialElementHit(x: x!, y: y!, in: context) : nil)
+            if let el = targetEl, el.secure {
                 return .confirm(reason: "即将聚焦密码输入框 (#\(el.ref))")
             }
         default:
             break
         }
 
-        // 2. Destructive shell / command text check
-        if case .type(let text, _, _, _, _, _) = step {
+        // 2. Destructive shell / command text & Compose Auto-Send (`submit: true`) Protection
+        if case .type(let text, let ref, let x, let y, _, let submit) = step {
             let lowered = text.lowercased()
             if let hit = dangerousTextPatterns.first(where: { lowered.contains($0) }) {
                 return .confirm(reason: "输入内容包含高危命令片段（\(hit)）")
             }
+            if submit, let ctx = context {
+                let targetInput = ref.flatMap { ctx.element(forRef: $0) }
+                    ?? ((x != nil && y != nil) ? spatialElementHit(x: x!, y: y!, in: ctx) : nil)
+                    ?? priorFocusedRef.flatMap { ctx.element(forRef: $0) }
+                    ?? ctx.focusedRef.flatMap { ctx.element(forRef: $0) }
+                let inputRole = targetInput?.role.lowercased() ?? ""
+                let inputLabel = (targetInput?.label ?? "").lowercased()
+                let isRoutineSearchOrPalette = inputRole == "searchfield"
+                    || routineNavigationInputTerms.contains(where: { inputLabel.contains($0) })
+
+                if !isRoutineSearchOrPalette,
+                    let sendControl = ctx.elements.first(where: { el in
+                        guard el.enabled,
+                            !el.editable,
+                            composeActionControlRoles.contains(el.role.lowercased()),
+                            el.label.count <= 24
+                        else { return false }
+                        let lbl = el.label.lowercased()
+                        return composeSendButtonTerms.contains { matchesHighStakesTerm(label: lbl, term: $0) }
+                    })
+                {
+                    return .confirm(reason: "当前窗口含「\(sendControl.label)」操作，确认输入并回车发送/提交")
+                }
+            }
         }
 
-        // 3. High-stakes UI action check (Send / Delete / Pay / Format / Cmd+Backspace)
+        // 3. High-stakes UI action check (`#ref`, spatial `(x,y)` Vision/AX hit, `invoke_menu`, and destructive hotkeys)
         switch step {
-        case .click(let ref, _, _, _, _, _):
-            if let ref, let el = context?.element(forRef: ref) {
+        case .click(let ref, let x, let y, _, _, _):
+            let resolvedEl = ref.flatMap { context?.element(forRef: $0) }
+                ?? ((x != nil && y != nil) ? spatialElementHit(x: x!, y: y!, in: context) : nil)
+            if let el = resolvedEl {
                 let label = el.label.lowercased()
                 if let term = highStakesControlTerms.first(where: { matchesHighStakesTerm(label: label, term: $0) }) {
                     return .confirm(reason: "目标「\(el.label)」涉及敏感操作（\(term)）")
                 }
+            }
+        case .invokeMenu(let path):
+            let lowerPath = path.lowercased()
+            if let term = highStakesControlTerms.first(where: { matchesHighStakesTerm(label: lowerPath, term: $0) }) {
+                return .confirm(reason: "菜单命令「\(path)」涉及敏感操作（\(term)）")
             }
         case .hotkey(let key, let mods):
             let k = key.lowercased()
@@ -524,9 +768,11 @@ public enum SafetyPolicy {
         guard !label.isEmpty else { return false }
         let isASCII = term.utf8.allSatisfy { $0 < 128 }
         if isASCII {
-            // Word-boundary check so "send" doesn't false-positive on "ascend"
+            // Identifier- & path-safe boundary check: prevents "send" matching "ascend" AND prevents
+            // dotted/slashed filenames or package slugs (e.g. "TencentMeeting_...publish.arm64") from false-positiving on "publish".
             let escaped = NSRegularExpression.escapedPattern(for: term)
-            return label.range(of: "\\b\(escaped)\\b", options: [.regularExpression, .caseInsensitive]) != nil
+            let pattern = "(?<![A-Za-z0-9_./-])\(escaped)(?![A-Za-z0-9_./-])"
+            return label.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         } else {
             return label.contains(term)
         }

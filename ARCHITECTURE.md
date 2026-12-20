@@ -1,4 +1,4 @@
-# PlumePilot — 系统架构与实时控制链路设计 (v0.6.0)
+# PlumePilot — 系统架构、2D CSG 感知与冻结核心控制链路设计 (v0.8.0)
 
 `PlumePilot` 面向 **开源实时桌面协作助手（Open-Source Skydive-Class Co-Pilot）** 从零设计构建：开启会话后，系统持续聆听用户流式语音、持续观察 **Mac 主屏幕 (`CGMainDisplayID`)** 的动态变化、融合无障碍语义树与端侧 Apple Neural Engine 视觉布局识别理解界面、在前台与用户并肩操作电脑，并在任意时刻毫秒级响应用户的语音改口与物理键鼠接管。
 
@@ -23,10 +23,13 @@
 - **Tier 2 — 统一 `0..1000 × 0..1000` 归一化坐标 + 边缘刻度尺**：全链路兜底坐标统一对齐主流多模态模型预训练的 `0..1000` 归一化空间，并在截图顶部与左缘绘制 `100..900` 视觉刻度标尺，消除长宽比心算误差。
 - **视觉落点准星 (`⊕`)**：每帧截图自动以高对比洋红色十字准星标出上一拍指针动作的真实落点，赋予模型“视觉本体感觉”，一旦点击纯图标或画布出现偏差即可在下一帧直觉纠偏。
 
-### 4. 两段式抗噪流式语音抢占 (Two-Stage ASR-Confirmed Barge-In)
-- **阶段 1 — `~45ms` 起音本地门控冻结 (`Freeze`)**：自适应底噪边界器检测到有效起音瞬间同步锁定 `ActionGate.setFrozen(true)`，挂起本地尚未发出的点击/按键，但**暂不取消在途模型推理**。
-- **阶段 2 — 实词确认抢占 vs. 杂音自愈**：仅当流式 ASR 解码出真实字词时才升级为正式打断（取消在途轮次 + 在用户说话期间并行预热最新画面与 AX/Vision 快照）；若 `450ms` 内无识别字词（如敲击键盘、放杯子、咳嗽），自动解冻无缝恢复执行。
-- **口语交互鲁棒性**：内置句尾 `280ms` 呼吸冷却窗、纯语气词（`"啊/呃/嗯/um"`）过滤（保持原任务上下文不断裂）、短停顿中英混说后缀（如 `.py`）自动续接，以及 `"停 / 别动 / stop"` 本地 `0ms` 急停与 `"确认 / 取消"` 语音护栏审批。
+### 4. 全双工超标量语音流水线：投机预推理、三路并听仲裁与边说边做
+- **自适应快慢双阈值端点**：完整指令静音确认窗口从 `680ms` 动态压缩至 `350ms`（停止/确认口令 `280ms`；句尾带 `"打开 / 输入 / 把 / 然后"` 等未完悬空词时自动保持 `660ms` 耐心窗口防截断）。
+- **`180ms` 微停顿投机预推理 (`Speculative Preflight` + `CommitBarrier`)**：说话中途出现 `180ms` 微停顿且字幕已稳定 `100ms` 时，后台立即复用 HTTP/2 多路并发流携带 `WorldStateCache` 热快照向模型发起投机 SSE 请求，并在流式吐出 `steps[0]` 闭合括号瞬间异步执行零副作用 **`Pointer Pre-Glide`（光标提前滑移至 `#ID` 悬停）**；当 `350ms` 端点确认且规范化句意一致时，`0ms` 重发直接开启 `CommitBarrier` 落点击。
+- **三路全双工意图分流**：
+  1. **急停 / 否定纠偏**（`"停 / 不对 / 别点 / 算了 / 换成..."`）：实时字幕阶段即 `0ms` 硬抢占取消在途轮次；
+  2. **顺承追单**（`"然后再... / 接着... / 再往下滑..."` 或尾步收尾期）：立即解冻 `ActionGate` 放行当前动作并行完成，同时将新语音指令压入 `queuedFollowUpInstructions` 异步队列无缝续接；
+  3. **句内安全前置动作边说边做 (`Clause Pipelining`)**：长句前半句识别出独立可逆动作（仅限 `open_app`、`open_url`、`scroll`、`move`）时在用户继续说后半句的同时提前上屏执行，实质修改型动作（`click`、`type`、`hotkey`、`drag`）严格等待整句端点确认。
 
 ### 5. 引擎级闭环核验、输入法免疫执行与防震荡熔断
 - **乐观 `completed` 闭环无响应核验**：模型标记 `completed` 的界面交互动作若在 `240ms` 内产生局部像素反馈 (`hasAnyLocalizedFeedback`) 则 `0` 额外开销立即完成；若屏幕 `0` 像素变化，引擎自动触发 1 次携带 `⊕` 落点准星的闭环复核轮次。
@@ -76,21 +79,31 @@ flowchart TB
 | 目录 / 文件 | 核心职责 |
 |---|---|
 | `Sources/PlumeCore/Geometry.swift` | 主屏 `0..1000` 归一化几何、Quartz/AppKit 双向坐标映射、主屏严格钳制与副屏窗口归位计算 |
-| `Sources/PlumeCore/Observation.swift` | `UIElementSnapshot` / `UIContextSnapshot` 模型、零宽水印剥离、密码脱敏与 `32×18` `LumaSignature` 局部像素反馈检测 |
-| `Sources/PlumeCore/Actions.swift` | 微批次动作协议 (`AgentStep` / `AgentTurnPlan`)、显式滚动方向归一化与客户端 `SafetyPolicy` 分级风险分类器 |
-| `Sources/PlumeCore/ControlGate.swift` | 支持 `Freeze / Auto-Unfreeze / Interrupt` 的线程安全 `ActionGate`、自适应底噪 `VoiceBoundary`、语气词过滤与断句续接 |
-| `Sources/PlumeCore/PromptBuilder.swift` | 多供应商配置、滚动事件时间线 (`ConversationTimeline`)、紧凑无 `null` JSON 协议与钉选主目标 Prompt 构建 |
-| `Sources/PlumePilot/ScreenStream.swift` | `ScreenCaptureKit` 30fps 主屏帧流（排除自身进程）与按需 JPEG 编码 |
-| `Sources/PlumePilot/AXInspector.swift` | 后台无障碍树双桶遍历、顶层右键菜单与标签页子按钮发现、WindowServer Z-Order 遮挡剔除与副屏活动窗口归位 |
-| `Sources/PlumePilot/VisionPerception.swift` | 稀疏 AX / `<canvas>` 窗口下的端侧 Apple Neural Engine 硬件 ROI 视觉文本/按钮布局检测与 IoU 融合 |
-| `Sources/PlumePilot/SoMAnnotator.swift` | CoreGraphics + CoreText 高速绘制 `#ID` 标签框、`0..1000` 顶部/左侧刻度标尺与洋红色 `⊕` 上一拍落点准星 |
-| `Sources/PlumePilot/VoiceStream.swift` | `AVAudioEngine` 连续拾音、前导环形缓冲、实词确认两段式 Barge-In 与本机流式语音转写 |
+| `Sources/PlumeCore/Observation.swift` | `UIElementSnapshot` / `UIContextSnapshot`、2D CSG 可点击表面求解器 (`resolveCSGCandidates`)、`6×4` 主画布 `AXCoverage`、主窗与弹出子窗并集与投机 ROI 覆盖校验、`LumaSignature` 三态反馈检测 |
+| `Sources/PlumeCore/Actions.swift` | Action-First 微批次动作协议 (`AgentStep` / `AgentTurnPlan`)、SSE 流式首步提取、图标尺度语义循环签名与状态感知微批次 `SafetyPolicy` |
+| `Sources/PlumeCore/ControlGate.swift` | 单调撤销水位线 `ActionGate`、神经韵律端点与分层轮转 N-Best `TimeIndexedTranscriptAssembler`（零语言硬编码枚举词表） |
+| `Sources/PlumeCore/TurnStateMachine.swift` | 单一事实来源轮次仲裁状态机、`TaskThread` 多轮澄清上下文、`GoalLedger` 死动作单轮硬门禁 (`forbiddenDeadActions`) 与 FIFO 退出漏斗 |
+| `Sources/PlumeCore/PromptBuilder.swift` | 多供应商配置、前缀缓存友好型 Prompt 排序、连续执行步骤自动合并时间线 (`ConversationTimeline`) 与可扩展 `FROZEN CORE RULES` |
+| `Sources/PlumePilot/ObservationHandleStore.swift` | 零 Actor 锁争用版本化句柄库、本机全量 `InstalledAppCatalog`、折行字形 `kAXBoundsForRange` 拆解、`AXUIElementCopyElementAtPosition` 命中归属校验与 `invoke_menu` 菜单直调 |
+| `Sources/PlumePilot/ScreenStream.swift` | `ScreenCaptureKit` 30fps 主屏帧流（排除自身进程，`1344×756` 对齐 28×28 ViT Patch 网格）与按需编码 |
+| `Sources/PlumePilot/AXInspector.swift` | 后台无障碍树遍历、自定义 `AXUnknown` 隐藏原生控件空间解盲、WindowServer Z-Order 遮挡剔除、非前台空间命中窗口恢复与副屏活动窗口归位 |
+| `Sources/PlumePilot/VisionPerception.swift` | 稀疏 AX / `<canvas>` / 自绘外壳下的端侧 Apple Neural Engine 硬件 ROI 视觉检测与全字段无损融合 |
+| `Sources/PlumePilot/WorldStateCache.swift` | 事件驱动因果世界状态热缓存：三路并行流水线（底图预栅格化 // 投机 Vision // AX 遍历）、投机 ROI `>=94%` 覆盖校验与单飞合并 |
+| `Sources/PlumePilot/SoMAnnotator.swift` | 双阶段 CoreGraphics + CoreText 预栅格化渲染 `#ID` 标签框、`0..1000` 顶部/左侧刻度标尺与洋红色 `⊕` 上一拍落点准星 |
+| `Sources/PlumePilot/VoiceStream.swift` / `DuplexVoiceCoordinator.swift` | `SpeechAnalyzer` / `SpeechTranscriber` + `SpeechDetector` 神经 VAD、实时跨模态场景热词刷新、默认稳态非全双工与可选实验性全双工协调器 |
 | `Sources/PlumePilot/ModelRouter.swift` | DeepSeek V4.1 Flash 原生极速 SSE 流式引擎、OpenAI WebSocket、Claude、Gemini、Ollama 与钥匙串/`.env` 安全凭据读取 |
 | `Sources/PlumePilot/CodexAppServer.swift` | 长驻 `codex app-server` JSON-RPC 守护进程管理、持久线程复用与 `turn/interrupt` |
-| `Sources/PlumePilot/Actuator.swift` | 主屏硬件级 `CGEvent` 点击/拖拽、完整触控板手势相位平滑滚轮、IME 免疫事务级剪贴板文本输入与应用/URL 激活归位 |
+| `Sources/PlumePilot/Actuator.swift` | 主屏硬件级 `CGEvent` 点击/拖拽、双层 IME 免疫输入（单行直接 UTF-16 Unicode 注入 + 多行串行事务剪贴板）、失焦单行框自愈点击与免菜单清空 |
 | `Sources/PlumePilot/InputArbiter.swift` | `SkydiveSyntheticEventTag` 合成轨迹回声过滤、物理移鼠抢占仲裁与全局 `Esc` / 双击 `Esc` 监听 |
-| `Sources/PlumePilot/SessionController.swift` | 感知→推理→护栏→执行→闭环核验主状态机、说话期双路并行预采样与周期震荡熔断器 |
-| `Sources/PlumePilot/HUDViews.swift` / `Host.swift` | 无边框顶部灵动胶囊悬浮窗、执行期鼠标穿透、全局快捷键 (`⌃⌥ Space` / `⌃⌥ .`) 与权限引导面板 |
+| `Sources/PlumePilot/SessionController.swift` | 感知→推理→护栏→SSE 首步流式并行执行→闭环核验主状态机与事务级时间线提交 |
+| `Sources/PlumePilot/HUDViews.swift` / `Host.swift` | 无边框顶部灵动胶囊悬浮窗、全双工实验提醒开关、执行期鼠标穿透、全局快捷键 (`⌃⌥ Space` / `⌃⌥ .`) 与端到端 `--self-test` |
 | `Sources/PlumePilot/CanopyOverlay.swift` | 主屏全屏鼠标穿透引导层（呼吸光边、虚拟点击波纹、框选/圆圈/箭头/标签标注） |
 | `Sources/PlumePilot/DebugTrace.swift` / `DebugPanelView.swift` | 全链路毫秒级耗时拆解、模型完整输入/流式原始输出与 SoM 标注帧实时可视化调试看板 |
-| `Sources/PlumeChecks/main.swift` | 40 项核心架构回归自检套件（几何钳制、副屏归位、帧差反馈、紧凑协议、安全护栏、门控抢占与语音边界） |
+| `Sources/PlumeChecks/main.swift` | 85 项核心架构回归检查套件与 `FROZEN-A ~ FROZEN-H` 只增不减稳定性契约门禁 |
+
+---
+
+## 四、WebRTC 适用时机与后续演进边界 (TODO)
+
+1. **HTTP/2 图文 SSE 模型（当前默认路径）不走本地/中转 WebRTC**：当推理服务端只提供 HTTP/2 `(Prompt + Image) -> SSE JSON` 接口（如 DeepSeek V4.1 Flash、Claude、Qwen-VL）时，本机单进程内存共享 + `WorldStateCache` + HTTP/2 多路并发投机流已是最低延迟链路；额外包装一层 WebRTC 音视频编解码与网关抽帧只会引入 `50–120 ms` 的纯额外开销。
+2. **原生端到端实时音频模型（TODO: `RealtimeWebRTCClient`）**：仅当对接原生接收 RTP 音频/视频轨的端到端实时模型（如 OpenAI Realtime / GPT-Live SDP WebRTC 接口）时，引入 WebRTC 才能发挥真正价值——利用 `20ms` Opus UDP 音频直推启用服务端原生语义 VAD（彻底消除本地离线 ASR 同音字误差与静音等待），并通过 `DataChannel` 直接驱动本项目的 `#ID` Set-of-Mark 与 `DesktopActuator` 执行引擎。

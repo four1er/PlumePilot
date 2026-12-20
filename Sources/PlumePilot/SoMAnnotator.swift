@@ -8,15 +8,41 @@ import UniformTypeIdentifiers
 /// Thread-safe CoreGraphics + CoreText Set-of-Mark (`#ID`), Calibrated `0..1000` Edge Rulers,
 /// and Proprioceptive Last-Pointer Crosshair (`⊕`) visual annotator.
 public enum SoMAnnotator {
-    public static func annotate(
+    /// Default cloud VLM upload long-edge resolution aligned to `28×28` ViT patches (`1064 = 38×28`; `16:9` -> `1064×588 = 38×21` patches).
+    /// Local `ScreenCaptureKit` stays at `1344×756` for full-precision ANE `VisionPerception` OCR, while `#ID` badges and rulers
+    /// are drawn at crisp native vector resolution AFTER downscaling onto `1064×588` (cutting ~33% ViT visual tokens and ~38% pixels!).
+    public static let defaultUploadMaxLongEdge = 1064
+
+    /// Single-owner pre-rasterized base canvas (`1064×588` screenshot + `0..1000` calibrated edge rulers)
+    /// that can be rendered in parallel while `AXInspector` queries Accessibility IPC!
+    public struct PreparedCanvas: @unchecked Sendable {
+        fileprivate let context: CGContext
+        public let width: Int
+        public let height: Int
+    }
+
+    public static func prepareBaseCanvas(
         cgImage: CGImage,
-        elements: [UIElementSnapshot],
-        lastPointerPoint: NormalizedPoint? = nil,
-        jpegQuality: Double = 0.74
-    ) -> Data? {
-        let imgW = cgImage.width
-        let imgH = cgImage.height
-        guard imgW > 0, imgH > 0 else { return nil }
+        maxLongEdge: Int = defaultUploadMaxLongEdge
+    ) -> PreparedCanvas? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let imgW: Int
+        let imgH: Int
+        let longEdge = max(srcW, srcH)
+        if maxLongEdge > 0 && longEdge > maxLongEdge {
+            let scale = Double(maxLongEdge) / Double(longEdge)
+            let rawW = max(28, Int((Double(srcW) * scale).rounded()))
+            let rawH = max(28, Int((Double(srcH) * scale).rounded()))
+            // Snap to clean 28×28 ViT patch multiples when >= 560px so cloud vision encoders pay zero padding waste
+            imgW = rawW >= 560 ? max(28, ((rawW + 14) / 28) * 28) : rawW
+            imgH = rawH >= 336 ? max(28, ((rawH + 14) / 28) * 28) : rawH
+        } else {
+            imgW = srcW
+            imgH = srcH
+        }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
@@ -32,14 +58,25 @@ public enum SoMAnnotator {
 
         let fW = CGFloat(imgW)
         let fH = CGFloat(imgH)
-        let fullRect = CGRect(x: 0, y: 0, width: fW, height: fH)
-        ctx.draw(cgImage, in: fullRect)
-
+        ctx.interpolationQuality = (imgW == srcW && imgH == srcH) ? .none : .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: fW, height: fH))
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
 
         // 1. Calibrated 0..1000 Edge Rulers along Top and Left borders (visual coordinate grounding for unmarked icons/canvas)
         drawCalibratedEdgeRulers(in: ctx, width: fW, height: fH)
+        return PreparedCanvas(context: ctx, width: imgW, height: imgH)
+    }
+
+    public static func finalizeOverlayAndEncode(
+        canvas: PreparedCanvas,
+        elements: [UIElementSnapshot],
+        lastPointerPoint: NormalizedPoint? = nil,
+        jpegQuality: Double = 0.48
+    ) -> Data? {
+        let ctx = canvas.context
+        let fW = CGFloat(canvas.width)
+        let fH = CGFloat(canvas.height)
 
         // 2. Set-of-Mark (#ID) bounding outlines & non-overlapping pill badges
         if !elements.isEmpty {
@@ -153,6 +190,21 @@ public enum SoMAnnotator {
         }
 
         return encodeJPEG(from: ctx, quality: jpegQuality)
+    }
+
+    public static func annotate(
+        cgImage: CGImage,
+        elements: [UIElementSnapshot],
+        lastPointerPoint: NormalizedPoint? = nil,
+        jpegQuality: Double = 0.48
+    ) -> Data? {
+        guard let canvas = prepareBaseCanvas(cgImage: cgImage) else { return nil }
+        return finalizeOverlayAndEncode(
+            canvas: canvas,
+            elements: elements,
+            lastPointerPoint: lastPointerPoint,
+            jpegQuality: jpegQuality
+        )
     }
 
     private static func drawCalibratedEdgeRulers(in ctx: CGContext, width fW: CGFloat, height fH: CGFloat) {

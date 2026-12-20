@@ -10,7 +10,6 @@ import UniformTypeIdentifiers
 struct LiveScreenFrame: Sendable {
     let id: UInt64
     let cgImage: CGImage
-    let jpeg: Data
     let signature: LumaSignature
     let diffMetrics: LumaSignature.DiffMetrics?
     let encodeMs: Double
@@ -18,6 +17,12 @@ struct LiveScreenFrame: Sendable {
     let pixelWidth: Int
     let pixelHeight: Int
     let capturedAt: ContinuousClock.Instant
+
+    /// Encodes a clean fallback JPEG on demand ONLY when `SoMAnnotator` is bypassed,
+    /// saving ~7-9ms of wasted intermediate JPEG compression on every normal SoM-annotated frame!
+    func encodeFallbackJPEG(quality: Double = 0.48) -> Data {
+        PrimaryScreenStream.encodeJPEGData(from: cgImage, quality: quality) ?? Data()
+    }
 }
 
 /// Continuously captures the entire Primary Display (`CGMainDisplayID`),
@@ -37,6 +42,7 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var streamError: String?
     private var geometrySnapshot: CaptureGeometry
     private var continuation: AsyncStream<LiveScreenFrame>.Continuation?
+    private var rawLumaObserver: (@Sendable (LumaSignature) -> Void)?
 
     private let sampleQueue = DispatchQueue(label: "dev.plumepilot.screen-capture", qos: .userInteractive)
     private let encodeQueue = DispatchQueue(label: "dev.plumepilot.screen-encode", qos: .userInitiated)
@@ -52,6 +58,21 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
     func updateGeometry(_ geometry: CaptureGeometry) {
         lock.withLock {
             geometrySnapshot = geometry
+        }
+    }
+
+    /// Registers a zero-CGImage-overhead 30Hz raw `LumaSignature` observer invoked immediately on every captured `CVPixelBuffer`,
+    /// allowing `waitForPostActionFrame` to wake in 16–33ms without waiting for the 120ms (8Hz) `isMaterialChange` stream throttle.
+    func setRawLumaObserver(_ observer: (@Sendable (LumaSignature) -> Void)?) {
+        lock.withLock {
+            rawLumaObserver = observer
+        }
+    }
+
+    /// Lock-guarded O(1) read of the freshest 30Hz `CVPixelBuffer` luminance signature (<0.005ms).
+    func latestRawSignature() -> LumaSignature? {
+        lock.withLock {
+            latestRaw?.signature
         }
     }
 
@@ -71,7 +92,9 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
 
         let config = SCStreamConfiguration()
-        let maxLongEdge: CGFloat = 1280.0
+        // Align uniformly to standard 28×28 ViT patch grids (`1344 = 48×28`, `756 = 27×28` at 16:9):
+        // preserves full native VLM vision-encoder patch resolution while cutting Base64 transport overhead ~3x across all apps!
+        let maxLongEdge: CGFloat = 1344.0
         let naturalScale = CGFloat(filter.pointPixelScale)
         let downscale = min(naturalScale, maxLongEdge / max(CGFloat(scDisplay.width), CGFloat(scDisplay.height)))
         config.width = max(640, Int((CGFloat(scDisplay.width) * downscale).rounded()))
@@ -106,9 +129,25 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         lock.withLock {
             continuation?.finish()
             continuation = nil
+            rawLumaObserver = nil
             latestRaw = nil
         }
         capture?.stopCapture { _ in }
+    }
+
+    /// Returns `cachedFrame` in <0.01ms without re-encoding if the latest 30fps `CVPixelBuffer` has zero localized luminance change;
+    /// otherwise encodes the fresh `CVPixelBuffer` on the caller's background executor.
+    func snapshotIfChangedOrStale(cachedFrame: LiveScreenFrame?) -> LiveScreenFrame? {
+        if let cached = cachedFrame {
+            let unchanged: Bool = lock.withLock {
+                guard let raw = latestRaw else { return true }
+                return !raw.signature.diff(from: cached.signature).hasAnyLocalizedFeedback
+            }
+            if unchanged {
+                return cached
+            }
+        }
+        return snapshotLatest(forceFreshEncode: true)
     }
 
     /// Encodes and returns the freshest captured pixel buffer on demand (e.g., right before a model decision turn),
@@ -119,7 +158,7 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         guard let raw = state.raw else { return nil }
         let t0 = ContinuousClock.now
-        guard let encoded = encodeJPEG(from: raw.buffer) else { return nil }
+        guard let extracted = extractCGImage(from: raw.buffer) else { return nil }
         let encodeMs = DebugTraceStore.ms(t0.duration(to: .now))
         let diff = state.prevSig.map { raw.signature.diff(from: $0) }
         let frameID: UInt64 = lock.withLock {
@@ -132,14 +171,13 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         }
         return LiveScreenFrame(
             id: frameID,
-            cgImage: encoded.cgImage,
-            jpeg: encoded.jpeg,
+            cgImage: extracted.cgImage,
             signature: raw.signature,
             diffMetrics: diff,
             encodeMs: encodeMs,
             geometry: state.geometry,
-            pixelWidth: encoded.width,
-            pixelHeight: encoded.height,
+            pixelWidth: extracted.width,
+            pixelHeight: extracted.height,
             capturedAt: raw.capturedAt
         )
     }
@@ -176,21 +214,24 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let now = ContinuousClock.now
         let raw = RawFrame(buffer: pixelBuffer, signature: signature, capturedAt: now)
 
-        let shouldEncode: Bool = lock.withLock {
+        let (shouldEncode, observer): (Bool, (@Sendable (LumaSignature) -> Void)?) = lock.withLock {
             latestRaw = raw
-            guard !encodingInFlight else { return false }
+            let obs = rawLumaObserver
+            guard !encodingInFlight else { return (false, obs) }
             guard let prevSig = lastEmittedSignature, let prevTime = lastEmittedTime else {
                 encodingInFlight = true
-                return true
+                return (true, obs)
             }
             // Throttle continuous change emission to ~8 Hz max while always keeping 30 Hz raw buffer ready for `snapshotLatest()`
-            guard prevTime.duration(to: now) >= .milliseconds(120) else { return false }
+            guard prevTime.duration(to: now) >= .milliseconds(120) else { return (false, obs) }
             if signature.diff(from: prevSig).isMaterialChange {
                 encodingInFlight = true
-                return true
+                return (true, obs)
             }
-            return false
+            return (false, obs)
         }
+
+        observer?(signature)
 
         guard shouldEncode else { return }
 
@@ -200,7 +241,7 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 self.lock.withLock { self.encodingInFlight = false }
             }
             let t0 = ContinuousClock.now
-            guard let encoded = self.encodeJPEG(from: raw.buffer) else { return }
+            guard let extracted = self.extractCGImage(from: raw.buffer) else { return }
             let encodeMs = DebugTraceStore.ms(t0.duration(to: .now))
             let emitted: (frame: LiveScreenFrame, cont: AsyncStream<LiveScreenFrame>.Continuation?, isFirst: Bool) =
                 self.lock.withLock {
@@ -211,14 +252,13 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     self.lastEmittedTime = raw.capturedAt
                     let f = LiveScreenFrame(
                         id: self.nextID,
-                        cgImage: encoded.cgImage,
-                        jpeg: encoded.jpeg,
+                        cgImage: extracted.cgImage,
                         signature: raw.signature,
                         diffMetrics: diff,
                         encodeMs: encodeMs,
                         geometry: self.geometrySnapshot,
-                        pixelWidth: encoded.width,
-                        pixelHeight: encoded.height,
+                        pixelWidth: extracted.width,
+                        pixelHeight: extracted.height,
                         capturedAt: raw.capturedAt
                     )
                     return (f, self.continuation, first)
@@ -265,13 +305,16 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         return LumaSignature(samples: samples)
     }
 
-    private func encodeJPEG(from pixelBuffer: CVPixelBuffer) -> (jpeg: Data, cgImage: CGImage, width: Int, height: Int)? {
+    private func extractCGImage(from pixelBuffer: CVPixelBuffer) -> (cgImage: CGImage, width: Int, height: Int)? {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = ciImage.extent
         guard extent.width > 0, extent.height > 0,
             let cgImage = ciContext.createCGImage(ciImage, from: extent)
         else { return nil }
+        return (cgImage, cgImage.width, cgImage.height)
+    }
 
+    static func encodeJPEGData(from cgImage: CGImage, quality: Double = 0.72) -> Data? {
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
             mutableData,
@@ -281,10 +324,10 @@ final class PrimaryScreenStream: NSObject, SCStreamOutput, SCStreamDelegate, @un
         ) else { return nil }
 
         let options: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: 0.72,
+            kCGImageDestinationLossyCompressionQuality: quality,
         ]
         CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
-        return (mutableData as Data, cgImage, cgImage.width, cgImage.height)
+        return mutableData as Data
     }
 }

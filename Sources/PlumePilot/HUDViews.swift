@@ -23,7 +23,10 @@ struct HUDPanelView: View {
     @FocusState private var inputFocused: Bool
 
     private var isCompactCapsule: Bool {
-        session.isSessionActive && !session.isHUDTextExpanded && session.pendingGuardrail == nil
+        session.isSessionActive
+            && !session.isHUDTextExpanded
+            && session.pendingGuardrail == nil
+            && !session.pendingFullDuplexPrompt
     }
 
     var body: some View {
@@ -213,6 +216,28 @@ struct HUDPanelView: View {
                 .menuStyle(.borderlessButton)
                 .fixedSize()
 
+                Button {
+                    session.requestSetFullDuplex(!session.speculativeFullDuplex)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: session.speculativeFullDuplex ? "waveform.badge.exclamationmark" : "waveform")
+                        Text(session.speculativeFullDuplex ? "全双工·实验" : "非全双工")
+                            .font(.caption)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        session.speculativeFullDuplex ? warnAmber.opacity(0.18) : .white.opacity(0.08),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(session.speculativeFullDuplex ? warnAmber : .white.opacity(0.82))
+                }
+                .help(
+                    session.speculativeFullDuplex
+                        ? "当前为全双工实验模式（点击切回默认非全双工稳态模式）"
+                        : "当前为默认非全双工模式（点击手动切换至全双工实验模式）"
+                )
+
                 Button(action: openDebug) {
                     HStack(spacing: 3) {
                         Image(systemName: "ladybug.fill")
@@ -246,19 +271,34 @@ struct HUDPanelView: View {
             }
 
             if !session.isSessionActive {
-                HStack(spacing: 12) {
+                HStack(spacing: 14) {
                     Toggle("观察主屏幕", isOn: $session.useScreen)
                         .toggleStyle(.switch)
                         .controlSize(.small)
+
+                    Toggle(
+                        "全双工 (实验)",
+                        isOn: Binding(
+                            get: { session.speculativeFullDuplex },
+                            set: { session.requestSetFullDuplex($0) }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
                     Spacer()
                     Label("麦克风：" + Microphone.label, systemImage: "mic")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                Text(session.executionMode.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    session.speculativeFullDuplex
+                        ? "⚠️ 当前已开启全双工实验模式（仍存在句中换气断句与并听抢跑问题）；建议日常使用默认非全双工。"
+                        : session.executionMode.subtitle
+                )
+                .font(.caption)
+                .foregroundStyle(session.speculativeFullDuplex ? warnAmber : .secondary)
             } else {
                 // Live Session Status Strip
                 HStack(spacing: 10) {
@@ -330,6 +370,34 @@ struct HUDPanelView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(height: session.statusMessage.count > 64 ? 66 : 36)
+            }
+
+            // Manual Full-Duplex Switch Reminder Card
+            if session.pendingFullDuplexPrompt {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(warnAmber)
+                        Text("实验功能提醒：全双工模式仍在完善中")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(warnAmber)
+                    }
+                    Text("全双工（句中微停顿预推理、分句边说边做与并听追单）目前仍存在一些问题需要继续完善（如句中换气提前断句或意图抢跑）。默认推荐使用更稳健的「非全双工」整句模式。")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.88))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("保持非全双工", action: session.cancelEnableFullDuplex)
+                            .buttonStyle(.bordered)
+                        Button("确认切换全双工", action: session.confirmEnableFullDuplex)
+                            .buttonStyle(.borderedProminent)
+                            .tint(warnAmber)
+                    }
+                }
+                .padding(10)
+                .background(warnAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(warnAmber.opacity(0.45)))
             }
 
             // High-Stakes Safety Guardrail Card ("平时不烦人、关键处必拦")
@@ -431,6 +499,10 @@ final class SettingsFormState: ObservableObject {
     @Published var mode: ExecutionMode = .copilot
     @Published var maxTurns = "20"
     @Published var english = false
+    @Published var voiceProcessingAEC = false
+    @Published var speculativeFullDuplex = false
+    @Published var showFullDuplexAlert = false
+    @Published var isLoadingInitial = true
     @Published var errorMessage = ""
 }
 
@@ -523,6 +595,25 @@ struct PreferencesView: View {
                         Text("简体中文 (支持中英混说)").tag(false)
                         Text("English").tag(true)
                     }
+                    Toggle("外放回声消除与波束降噪 (Apple VoiceProcessing AEC)", isOn: $form.voiceProcessingAEC)
+                    Text("外放音乐/视频使用语音控制时建议开启（自动防扬声器串音并最小化媒体压低）；佩戴蓝牙耳机听歌时建议保持关闭以保留高音质。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Toggle("启用全双工语音模式（实验功能，默认关闭）", isOn: $form.speculativeFullDuplex)
+                        .onChange(of: form.speculativeFullDuplex) { oldValue, newValue in
+                            if !form.isLoadingInitial && !oldValue && newValue {
+                                form.showFullDuplexAlert = true
+                            }
+                        }
+                    if form.speculativeFullDuplex {
+                        Text("⚠️ 提醒：全双工模式（句中投机预推理、边说边动与并听追单）目前仍有一些问题有待继续完善，可能出现句中换气提前断句或并听抢跑；日常稳定使用建议关闭并保持默认的非全双工模式。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("当前为默认的非全双工稳态模式：完整说完一句话后再执行动作，执行途中仍支持随时开口打断。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     LabeledContent("唤出 / 隐藏悬浮窗", value: "⌃⌥ Space")
                     LabeledContent("全局紧急停止", value: "连按两次 Esc  或  ⌃⌥ .")
                 }
@@ -552,6 +643,8 @@ struct PreferencesView: View {
                             apiKey: form.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
                             removeKey: form.removeKey,
                             english: form.english,
+                            voiceProcessingAEC: form.voiceProcessingAEC,
+                            speculativeFullDuplex: form.speculativeFullDuplex,
                             maxTurns: Int(form.maxTurns) ?? -1
                         )
                         onDone()
@@ -564,7 +657,16 @@ struct PreferencesView: View {
             .padding(14)
         }
         .frame(width: 560, height: 720)
+        .alert("全双工模式仍在完善中", isPresented: $form.showFullDuplexAlert) {
+            Button("保持默认非全双工", role: .cancel) {
+                form.speculativeFullDuplex = false
+            }
+            Button("仍要开启全双工") {}
+        } message: {
+            Text("全双工模式目前仍有一些问题需要继续完善（如句中换气提前断句、边说边动与并听误判等）。建议日常使用默认的非全双工模式，确定要手动切换到全双工吗？")
+        }
         .onAppear {
+            form.isLoadingInitial = true
             form.selectedProvider = session.provider
             form.model = session.modelName
             form.baseURL = session.customBaseURL
@@ -572,6 +674,11 @@ struct PreferencesView: View {
             form.mode = session.executionMode
             form.maxTurns = String(session.maxTurnsPerInstruction)
             form.english = session.englishSpeech
+            form.voiceProcessingAEC = session.voiceProcessingAEC
+            form.speculativeFullDuplex = session.speculativeFullDuplex
+            Task { @MainActor in
+                form.isLoadingInitial = false
+            }
         }
     }
 }

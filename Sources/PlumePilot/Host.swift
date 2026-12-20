@@ -458,7 +458,23 @@ final class AppHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
             PlannerRequest.isValidModelName(session.modelName)
         else { exit(1) }
 
-        // Verify SoMAnnotator (edge rulers + #ID badges + last-pointer reticle) & VisionPerception hybrid fusion
+        // Verify SoMAnnotator (28px ViT patch grid downscaling 1344x756 -> 1064x588 + crisp vector #ID badges + reticle) & VisionPerception hybrid fusion
+        if let hiResCtx = CGContext(
+            data: nil,
+            width: 1344,
+            height: 756,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ), let hiImg = hiResCtx.makeImage(),
+            let downscaledCanvas = SoMAnnotator.prepareBaseCanvas(cgImage: hiImg)
+        {
+            guard downscaledCanvas.width == 1064, downscaledCanvas.height == 588 else { exit(1) }
+        } else {
+            exit(1)
+        }
+
         if let ctx = CGContext(
             data: nil,
             width: 640,
@@ -476,7 +492,9 @@ final class AppHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 .font: NSFont.boldSystemFont(ofSize: 22),
                 .foregroundColor: NSColor.white,
             ]
-            // Bottom-left AppKit y = 180 corresponds to vertical midpoint (~500 in 0..1000 top-left space)
+            // Top-center search header (`y ≈ 125` in `0..1000` top-left space, inside HUD projection `x=345..630, y=39..194`)
+            // + midpoint content button (`y ≈ 500` in `0..1000` top-left space)
+            ("搜索音乐" as NSString).draw(at: NSPoint(x: 260, y: 302), withAttributes: attrs)
             ("播放全部" as NSString).draw(at: NSPoint(x: 260, y: 170), withAttributes: attrs)
             NSGraphicsContext.restoreGraphicsState()
 
@@ -486,27 +504,81 @@ final class AppHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 frontmostApp: "CustomDirectUIApp",
                 pid: 42,
                 windowBox: NormalizedRect(x: 100, y: 80, width: 800, height: 840),
+                runningApps: ["CustomDirectUIApp"],
+                installedApps: ["Visual Studio Code", "QQ音乐"],
                 elements: [
                     UIElementSnapshot(ref: "1", role: "button", label: "缩放或全屏窗口", box: NormalizedRect(x: 120, y: 95, width: 24, height: 24), pressable: true),
                 ]
             )
-            guard VisionPerception.shouldAugment(context: shellOnlyCtx) else { exit(1) }
-            let fused = VisionPerception.augment(context: shellOnlyCtx, cgImage: testImg, observationID: 1)
-            guard fused.addedCount >= 1,
+            guard shellOnlyCtx.axCoverage != .rich,
+                VisionPerception.shouldAugment(context: shellOnlyCtx)
+            else { exit(1) }
+            let simulatedHUDProjection = NormalizedRect(x: 345, y: 39, width: 285, height: 155)
+            let fused = VisionPerception.augment(
+                context: shellOnlyCtx,
+                cgImage: testImg,
+                observationID: 1,
+                excludedHUDRect: simulatedHUDProjection
+            )
+            guard fused.addedCount >= 2,
+                fused.snapshot.installedApps == ["Visual Studio Code", "QQ音乐"],
+                let topSearch = fused.snapshot.elements.first(where: { $0.role == "text" && $0.label.contains("搜索") }),
+                topSearch.ref == "2",
+                (350...620).contains(topSearch.box.center.x),
+                (95...175).contains(topSearch.box.center.y),
                 let detected = fused.snapshot.elements.first(where: { $0.role == "text" && $0.label.contains("播放") }),
-                detected.ref == "2",
+                detected.ref == "3",
                 (350...620).contains(detected.box.center.x),
                 (420...580).contains(detected.box.center.y)
             else { exit(1) }
 
-            guard let somJPEG = SoMAnnotator.annotate(
-                cgImage: testImg,
-                elements: fused.snapshot.elements,
-                lastPointerPoint: NormalizedPoint(x: 500, y: 483)
-            ), somJPEG.count > 400 else { exit(1) }
+            guard let baseCanvas = SoMAnnotator.prepareBaseCanvas(cgImage: testImg),
+                let stagedJPEG = SoMAnnotator.finalizeOverlayAndEncode(
+                    canvas: baseCanvas,
+                    elements: fused.snapshot.elements,
+                    lastPointerPoint: NormalizedPoint(x: 500, y: 483)
+                ),
+                stagedJPEG.count > 400,
+                let somJPEG = SoMAnnotator.annotate(
+                    cgImage: testImg,
+                    elements: fused.snapshot.elements,
+                    lastPointerPoint: NormalizedPoint(x: 500, y: 483)
+                ),
+                somJPEG.count == stagedJPEG.count
+            else { exit(1) }
+        }
+
+        // Verify unified InstalledAppCatalog OS-native app resolution (Bundle ID + localized FileManager/Cryptexes Bundle lookup)
+        let discoveredInstalledApps = InstalledAppCatalog.userFacingAppNames()
+        guard !discoveredInstalledApps.isEmpty,
+            DesktopActuator.resolveInstalledApp(named: "com.apple.finder") != nil,
+            DesktopActuator.resolveInstalledApp(named: "Finder") != nil,
+            DesktopActuator.resolveInstalledApp(named: "Safari") != nil
+        else { exit(1) }
+        if FileManager.default.fileExists(atPath: "/Applications/Visual Studio Code.app") {
+            guard discoveredInstalledApps.contains(where: { $0.caseInsensitiveCompare("Visual Studio Code") == .orderedSame }),
+                DesktopActuator.resolveInstalledApp(named: "Visual Studio Code")?.lastPathComponent == "Visual Studio Code.app",
+                DesktopActuator.resolveInstalledApp(named: "VS Code")?.lastPathComponent == "Visual Studio Code.app",
+                DesktopActuator.resolveInstalledApp(named: "vscode")?.lastPathComponent == "Visual Studio Code.app"
+            else { exit(1) }
         }
 
         session.useScreen = false
+        // Verify manual Full-Duplex switch reminder prompt gates enabling Full-Duplex
+        let savedDuplex = session.speculativeFullDuplex
+        if savedDuplex {
+            session.requestSetFullDuplex(false)
+        }
+        guard !session.speculativeFullDuplex, !session.pendingFullDuplexPrompt else { exit(1) }
+        session.requestSetFullDuplex(true)
+        guard !session.speculativeFullDuplex, session.pendingFullDuplexPrompt else { exit(1) }
+        session.cancelEnableFullDuplex()
+        guard !session.speculativeFullDuplex, !session.pendingFullDuplexPrompt else { exit(1) }
+        if savedDuplex {
+            session.requestSetFullDuplex(true)
+            session.confirmEnableFullDuplex()
+        }
+
         session.startSession(withVoice: false)
         guard session.isSessionActive, !session.isWorking else { exit(1) }
         session.emergencyInterrupt()
@@ -525,6 +597,23 @@ struct PlumePilotApp {
         if CommandLine.arguments.contains("--permissions") {
             print(AccessState.read().report)
             return
+        }
+        if CommandLine.arguments.contains("--dump-ax") {
+            Task {
+                let inspector = AXInspector()
+                let geometry = await MainActor.run {
+                    PrimaryScreen.currentGeometry() ?? PrimaryScreen.fallbackGeometry()
+                }
+                let timed = await inspector.snapshotTimed(observationID: 1, geometry: geometry)
+                if let snap = timed.snapshot {
+                    print("coverage=\(snap.axCoverage) durationMs=\(String(format: "%.1f", timed.durationMs)) count=\(snap.elements.count)")
+                    print(snap.compactSummary())
+                } else {
+                    print("snapshot=nil")
+                }
+                exit(0)
+            }
+            dispatchMain()
         }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

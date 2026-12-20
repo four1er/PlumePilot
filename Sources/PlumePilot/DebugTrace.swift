@@ -250,7 +250,7 @@ final class DebugTraceStore: ObservableObject {
         }
 
         out.append("\n## Recent Event Timeline")
-        for ev in events.suffix(50) {
+        for ev in events.suffix(80) {
             out.append(String(format: "- [+%.1f ms] [%@] %@", ev.relativeMs, ev.category, ev.detail))
         }
         return out.joined(separator: "\n")
@@ -258,7 +258,7 @@ final class DebugTraceStore: ObservableObject {
 
     func persistSnapshotIfDebug() {
         guard CommandLine.arguments.contains("--debug") else { return }
-        let markdown = exportDiagnosticMarkdown(for: nil, maxRecentTurns: 4)
+        let markdown = exportDiagnosticMarkdown(for: nil, maxRecentTurns: 12)
         Task.detached(priority: .utility) {
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".plumepilot", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

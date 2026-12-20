@@ -1,0 +1,106 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build, Check & Package (macOS arm64)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode 26+ Swift 6 toolchain
+        run: |
+          LATEST_XCODE="$(ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${LATEST_XCODE}" ] && [ -d "${LATEST_XCODE}/Contents/Developer" ]; then
+            sudo xcode-select -s "${LATEST_XCODE}/Contents/Developer"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Run PlumeChecks architecture & safety regression suite
+        run: swift run PlumeChecks
+
+      - name: Build signed Release PlumePilot.app bundle
+        run: ./scripts/build-app.sh
+
+      - name: Package .zip, .dmg, SHA-256 & Release Notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          ARCH="$(uname -m)"
+
+          # Ensure Info.plist version matches the release tag and re-verify ad-hoc code signature
+          plutil -replace CFBundleShortVersionString -string "${VERSION}" dist/PlumePilot.app/Contents/Info.plist
+          codesign --force --sign - --timestamp=none dist/PlumePilot.app
+          codesign --verify --strict dist/PlumePilot.app
+
+          ZIP_NAME="PlumePilot-${TAG}-macOS-${ARCH}.zip"
+          DMG_NAME="PlumePilot-${TAG}-macOS-${ARCH}.dmg"
+          SUM_NAME="PlumePilot-${TAG}-SHA256SUMS.txt"
+
+          ditto -c -k --sequesterRsrc --keepParent dist/PlumePilot.app "dist/${ZIP_NAME}"
+
+          DMG_STAGE="$(mktemp -d)"
+          cp -R dist/PlumePilot.app "${DMG_STAGE}/PlumePilot.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "PlumePilot ${TAG}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "dist/${DMG_NAME}"
+          rm -rf "${DMG_STAGE}"
+
+          (cd dist && shasum -a 256 "${ZIP_NAME}" "${DMG_NAME}" > "${SUM_NAME}")
+
+          TAG_ANNOTATION="$(git tag -l --format='%(contents)' "${TAG}" | sed '/^-----BEGIN PGP SIGNATURE-----$/,$d')"
+          {
+            if [ -n "${TAG_ANNOTATION}" ]; then
+              echo "${TAG_ANNOTATION}"
+              echo ""
+            fi
+            echo "### 安装与多版本并列对比说明 (Quick Start & Side-by-Side Comparison)"
+            echo ""
+            echo "由于 CI 构建包使用开源 Ad-hoc 签名（未绑定付费 Apple Developer ID 公证），下载解压后首次启动请先清除隔离属性："
+            echo ""
+            echo '```bash'
+            echo "# 解压到独立版本目录（便于与其它版本并列对比，互不覆盖）"
+            echo "mkdir -p ~/Downloads/PlumePilot-${TAG}"
+            echo "ditto -x -k ~/Downloads/${ZIP_NAME} ~/Downloads/PlumePilot-${TAG}"
+            echo "xattr -cr ~/Downloads/PlumePilot-${TAG}/PlumePilot.app"
+            echo ""
+            echo "# 启动（附加 --debug 可同时开启全链路耗时与模型输入/返回监控面板）"
+            echo "# 注：对比两个版本时请先退出正在运行的另一版 PlumePilot（菜单栏图标 → 退出，或 pkill -x PlumePilot）"
+            echo "open -n ~/Downloads/PlumePilot-${TAG}/PlumePilot.app --args --debug"
+            echo '```'
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat "dist/${SUM_NAME}"
+            echo '```'
+          } > dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "PlumePilot ${{ github.ref_name }}"
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/PlumePilot-${{ github.ref_name }}-macOS-*.zip
+            dist/PlumePilot-${{ github.ref_name }}-macOS-*.dmg
+            dist/PlumePilot-${{ github.ref_name }}-SHA256SUMS.txt

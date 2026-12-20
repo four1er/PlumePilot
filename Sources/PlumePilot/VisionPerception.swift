@@ -17,10 +17,6 @@ public enum VisionPerception {
         public let confidence: Float
     }
 
-    private static let chromeButtonLabels: Set<String> = [
-        "关闭窗口", "最小化窗口", "缩放或全屏窗口",
-    ]
-
     /// Pre-warms the Apple Neural Engine Vision text recognition graph in the background at session startup
     /// so live perception runs in ~45-75ms instead of paying a one-time cold compilation cost.
     public static func warmUp() {
@@ -42,42 +38,11 @@ public enum VisionPerception {
         try? VNImageRequestHandler(cgImage: img, options: [:]).perform([req])
     }
 
-    /// Universal spatial-density trigger:
-    /// - Returns `false` (0ms overhead) for AX-rich native/web/IDE windows.
-    /// - Returns `true` when the active window interior has `< 10` interactive AX controls (non-AX / custom UI apps),
-    ///   OR when the main viewport body below a browser/app toolbar (`lower 75%` of a sizable window) has `< 4` AX controls (`<canvas>` / WebGL viewports).
+    /// Driven directly by the window's 2D spatial `AXCoverage` profile (`0ms` overhead on `.rich` native/web/IDE windows;
+    /// active on `.sparseInterior` / `.none` viewports such as `<canvas>`, WebGL, Skia, DirectUI, Qt, Flutter, and games).
     public static func shouldAugment(context: UIContextSnapshot?) -> Bool {
         guard let context else { return true }
-        let elements = context.elements
-
-        if let wb = context.windowBox, wb.width >= 80, wb.height >= 80 {
-            let titlebarCutoff = wb.y + min(42, wb.height / 5)
-            let interiorCount = elements.filter { el in
-                guard !chromeButtonLabels.contains(el.label) else { return false }
-                let c = el.box.center
-                return c.x >= wb.x && c.x <= (wb.x + wb.width)
-                    && c.y >= titlebarCutoff && c.y <= (wb.y + wb.height)
-            }.count
-            if interiorCount < 10 {
-                return true
-            }
-
-            if wb.width >= 260 && wb.height >= 260 {
-                let bodyTop = wb.y + min(125, wb.height / 4)
-                let bodyCount = elements.filter { el in
-                    let c = el.box.center
-                    return c.x >= wb.x && c.x <= (wb.x + wb.width)
-                        && c.y >= bodyTop && c.y <= (wb.y + wb.height)
-                }.count
-                if bodyCount < 4 {
-                    return true
-                }
-            }
-            return false
-        }
-
-        let nonChromeCount = elements.filter { !chromeButtonLabels.contains($0.label) }.count
-        return nonChromeCount < 10
+        return context.axCoverage != .rich
     }
 
     /// Runs hardware-ROI Apple Vision OCR on `cgImage` (can execute concurrently while `AXInspector` queries IPC).
@@ -93,12 +58,8 @@ public enum VisionPerception {
             return ([], milliseconds(from: t0))
         }
 
-        let roiTopLeft: ScreenRect
-        if let wb = hintWindowBox, wb.width >= 60, wb.height >= 60 {
-            roiTopLeft = wb
-        } else {
-            roiTopLeft = ScreenRect(x: 0, y: 34, width: 1000, height: 936)
-        }
+        _ = excludedHUDRect // `PrimaryScreenStream` excludes `ownPID` at the ScreenCaptureKit compositor level, and `hudWindow.ignoresMouseEvents = true` provides click-through during actuation—never blindfold real app controls beneath the top-center HUD projection.
+        let roiTopLeft = SceneGraphGeometry.effectiveVisionROI(for: hintWindowBox)
 
         let roiMinX = min(0.96, max(0.0, Double(roiTopLeft.x) / 1000.0))
         let roiMaxYTop = min(1.0, max(0.04, Double(roiTopLeft.y + roiTopLeft.height) / 1000.0))
@@ -143,10 +104,6 @@ public enum VisionPerception {
 
             guard normW <= 860, normH <= 220 else { continue }
             let rect = ScreenRect(x: normX, y: normY, width: normW, height: normH)
-
-            if let hud = excludedHUDRect, intersects(rect, expand(hud, by: 4)) {
-                continue
-            }
             rawItems.append(DetectedItem(label: cleaned, box: rect, confidence: top.confidence))
         }
 
@@ -179,13 +136,21 @@ public enum VisionPerception {
                 continue
             }
             let overlapsAX = existing.contains { axEl in
-                guard axEl.role != "group" else { return false }
+                let rank = SceneGraphGeometry.semanticSpecificityRank(
+                    role: axEl.role,
+                    editable: axEl.editable,
+                    focused: axEl.focused
+                )
+                if rank <= 5 {
+                    return axEl.label.caseInsensitiveCompare(candidate.label) == .orderedSame
+                        && SceneGraphGeometry.iou(axEl.box, candidate.box) >= 0.55
+                }
                 return containsPoint(expand(axEl.box, by: 4), candidate.box.center)
-                    || iou(axEl.box, candidate.box) >= 0.30
+                    || SceneGraphGeometry.iou(axEl.box, candidate.box) >= 0.30
             }
             if overlapsAX { continue }
 
-            if let dupIdx = accepted.firstIndex(where: { iou($0.box, candidate.box) >= 0.52 }) {
+            if let dupIdx = accepted.firstIndex(where: { SceneGraphGeometry.iou($0.box, candidate.box) >= 0.52 }) {
                 if candidate.confidence > accepted[dupIdx].confidence {
                     accepted[dupIdx] = candidate
                 }
@@ -228,20 +193,17 @@ public enum VisionPerception {
             nextRef += 1
         }
 
-        let fused = UIContextSnapshot(
-            observationID: baseContext.observationID,
-            frontmostApp: baseContext.frontmostApp,
-            bundleID: baseContext.bundleID,
-            pid: baseContext.pid,
-            windowTitle: baseContext.windowTitle,
-            windowBox: baseContext.windowBox,
-            focusedRef: baseContext.focusedRef,
-            focusedSecure: baseContext.focusedSecure,
-            runningApps: baseContext.runningApps,
-            openWindows: baseContext.openWindows,
-            elements: existing + appended
+        let fusedElements = SceneGraphGeometry.deduplicateBySpatialDominance(
+            existing + appended,
+            box: \.box,
+            role: \.role,
+            label: \.label,
+            editable: \.editable,
+            focused: \.focused
         )
-        return (fused, appended.count)
+
+        let fused = baseContext.replacingElements(fusedElements)
+        return (fused, max(0, fusedElements.count - existing.count))
     }
 
     /// Convenience single-call entry point combining `detect` + `merge`.
@@ -273,12 +235,16 @@ public enum VisionPerception {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.recognitionLanguages = ["zh-Hans", "en-US"]
-        req.usesLanguageCorrection = false
+        req.usesLanguageCorrection = true
         return req
     }
 
     private static func isMeaningfulUILabel(_ text: String) -> Bool {
         guard !text.isEmpty else { return false }
+        // Filter passive media/clock duration timestamps (`04:59`, `00:00`, `1:23:45`) that clutter `#ID` tables without offering actionable targets
+        if text.range(of: #"^\d{1,2}:\d{2}(:\d{2})?$"#, options: .regularExpression) != nil {
+            return false
+        }
         for scalar in text.unicodeScalars {
             if CharacterSet.alphanumerics.contains(scalar) {
                 return true
