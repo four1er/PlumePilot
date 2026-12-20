@@ -14,6 +14,8 @@
 - 深度架构文档：[ARCHITECTURE.md](ARCHITECTURE.md)
 - 前期技术与同类开源工作调研：[docs/RESEARCH.md](docs/RESEARCH.md)
 
+https://videos.recordly.dev/s/452c1c85c6d0aeef488f41c3198b69729d90df5a8c9b2153d8b977d384692e68
+
 ---
 
 ## 目录
