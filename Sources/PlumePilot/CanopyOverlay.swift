@@ -27,7 +27,9 @@ final class CanopyOverlay {
     private var annotationClearTask: Task<Void, Never>?
 
     private let tealColor = NSColor(calibratedRed: 0.16, green: 0.85, blue: 0.74, alpha: 1.0)
+    private let coralColor = NSColor(calibratedRed: 0.98, green: 0.22, blue: 0.36, alpha: 1.0)
     private let amberColor = NSColor(calibratedRed: 1.0, green: 0.68, blue: 0.20, alpha: 1.0)
+    private let contrastHaloColor = NSColor(calibratedWhite: 0.06, alpha: 0.58)
 
     func attachToPrimaryScreen() {
         guard let screen = PrimaryScreen.nsScreen else { return }
@@ -162,8 +164,11 @@ final class CanopyOverlay {
         attachToPrimaryScreen()
         guard let screen = PrimaryScreen.nsScreen else { return }
 
-        let stroke = (amberHighlight ? amberColor : tealColor).cgColor
-        let fill = (amberHighlight ? amberColor : tealColor).withAlphaComponent(0.14).cgColor
+        let primaryNSColor = amberHighlight ? amberColor : coralColor
+        let stroke = primaryNSColor.cgColor
+        let fill = primaryNSColor.withAlphaComponent(amberHighlight ? 0.14 : 0.08).cgColor
+        let haloStroke = contrastHaloColor.cgColor
+        let screenSize = screen.frame.size
 
         for item in items {
             let startGlobal = geometry.quartzToAppKit(geometry.toQuartz(NormalizedPoint(x: item.x, y: item.y)))
@@ -174,42 +179,48 @@ final class CanopyOverlay {
 
             switch item.kind {
             case .box:
-                let normRect = NormalizedRect(
-                    x: item.x,
-                    y: item.y,
-                    width: item.width ?? 72,
-                    height: item.height ?? 50
-                )
+                let normRect = item.resolvedNormalizedRect(defaultPointSize: 72)
                 let globalRect = geometry.quartzToAppKit(geometry.toQuartz(normRect))
                 let localRect = globalRect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
-                    .insetBy(dx: -4, dy: -4)
-                let shape = CAShapeLayer()
-                shape.path = CGPath(roundedRect: localRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
-                shape.strokeColor = stroke
-                shape.fillColor = fill
-                shape.lineWidth = 3.0
-                annotationsLayer.addSublayer(shape)
+                    .insetBy(dx: -5, dy: -5)
+                let path = CGPath(roundedRect: localRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+                addDualStrokeShape(path: path, stroke: stroke, haloStroke: haloStroke, fill: fill)
                 if let text = item.text, !text.isEmpty {
-                    addPillLabel(text, at: CGPoint(x: localRect.minX, y: localRect.maxY + 8), color: amberHighlight ? amberColor : tealColor)
+                    let labelY = (localRect.maxY + 44 <= screenSize.height) ? (localRect.maxY + 8) : (localRect.minY - 34)
+                    addPillLabel(
+                        text,
+                        at: CGPoint(x: localRect.minX, y: labelY),
+                        color: primaryNSColor,
+                        lightText: !amberHighlight,
+                        screenSize: screenSize
+                    )
                 }
 
             case .circle:
-                let normRadius = CGFloat(item.width ?? 44) * 0.5
-                let radius = max(18.0, normRadius * (screen.frame.width / 1000.0))
-                let circleRect = CGRect(
-                    x: startLocal.x - radius,
-                    y: startLocal.y - radius,
-                    width: radius * 2,
-                    height: radius * 2
-                )
-                let shape = CAShapeLayer()
-                shape.path = CGPath(ellipseIn: circleRect, transform: nil)
-                shape.strokeColor = stroke
-                shape.fillColor = fill
-                shape.lineWidth = 3.0
-                annotationsLayer.addSublayer(shape)
+                let normRect = item.resolvedNormalizedRect(defaultPointSize: 76)
+                let globalRect = geometry.quartzToAppKit(geometry.toQuartz(normRect))
+                let rawLocal = globalRect.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+                // Expand symmetrically (~12%) so an axis-aligned ellipse cleanly circumscribes rectangular PDF diagrams without clipping corners
+                let padX = min(40.0, max(7.0, rawLocal.width * 0.12))
+                let padY = min(40.0, max(7.0, rawLocal.height * 0.12))
+                var ellipseRect = rawLocal.insetBy(dx: -padX, dy: -padY)
+                if ellipseRect.width < 34.0 {
+                    ellipseRect = ellipseRect.insetBy(dx: -(34.0 - ellipseRect.width) * 0.5, dy: 0)
+                }
+                if ellipseRect.height < 34.0 {
+                    ellipseRect = ellipseRect.insetBy(dx: 0, dy: -(34.0 - ellipseRect.height) * 0.5)
+                }
+                let path = CGPath(ellipseIn: ellipseRect, transform: nil)
+                addDualStrokeShape(path: path, stroke: stroke, haloStroke: haloStroke, fill: fill)
                 if let text = item.text, !text.isEmpty {
-                    addPillLabel(text, at: CGPoint(x: circleRect.midX - 40, y: circleRect.maxY + 8), color: amberHighlight ? amberColor : tealColor)
+                    let labelY = (ellipseRect.maxY + 44 <= screenSize.height) ? (ellipseRect.maxY + 8) : (ellipseRect.minY - 34)
+                    addPillLabel(
+                        text,
+                        at: CGPoint(x: ellipseRect.midX - 48, y: labelY),
+                        color: primaryNSColor,
+                        lightText: !amberHighlight,
+                        screenSize: screenSize
+                    )
                 }
 
             case .arrow:
@@ -222,18 +233,39 @@ final class CanopyOverlay {
                     x: endGlobal.x - screen.frame.minX,
                     y: endGlobal.y - screen.frame.minY
                 )
-                let arrowShape = makeArrowLayer(from: startLocal, to: endLocal, stroke: stroke)
+                let arrowHalo = makeArrowLayer(from: startLocal, to: endLocal, stroke: haloStroke, lineWidth: 7.2)
+                let arrowShape = makeArrowLayer(from: startLocal, to: endLocal, stroke: stroke, lineWidth: 3.8)
+                annotationsLayer.addSublayer(arrowHalo)
                 annotationsLayer.addSublayer(arrowShape)
                 if let text = item.text, !text.isEmpty {
-                    addPillLabel(text, at: CGPoint(x: startLocal.x, y: startLocal.y + 10), color: amberHighlight ? amberColor : tealColor)
+                    addPillLabel(
+                        text,
+                        at: CGPoint(x: startLocal.x, y: startLocal.y + 10),
+                        color: primaryNSColor,
+                        lightText: !amberHighlight,
+                        screenSize: screenSize
+                    )
                 }
 
             case .label:
                 if let text = item.text, !text.isEmpty {
-                    addPillLabel(text, at: startLocal, color: amberHighlight ? amberColor : tealColor)
+                    addPillLabel(
+                        text,
+                        at: startLocal,
+                        color: primaryNSColor,
+                        lightText: !amberHighlight,
+                        screenSize: screenSize
+                    )
                 }
             }
         }
+
+        let popIn = CABasicAnimation(keyPath: "opacity")
+        popIn.fromValue = 0.25
+        popIn.toValue = 1.0
+        popIn.duration = 0.16
+        popIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        annotationsLayer.add(popIn, forKey: "annotationsPopIn")
 
         if let seconds = autoClearSeconds {
             annotationClearTask = Task { [weak self] in
@@ -303,7 +335,27 @@ final class CanopyOverlay {
         }
     }
 
-    private func makeArrowLayer(from start: CGPoint, to end: CGPoint, stroke: CGColor) -> CAShapeLayer {
+    private func addDualStrokeShape(path: CGPath, stroke: CGColor, haloStroke: CGColor, fill: CGColor) {
+        let halo = CAShapeLayer()
+        halo.path = path
+        halo.strokeColor = haloStroke
+        halo.fillColor = nil
+        halo.lineWidth = 7.2
+        halo.lineCap = .round
+        halo.lineJoin = .round
+        annotationsLayer.addSublayer(halo)
+
+        let shape = CAShapeLayer()
+        shape.path = path
+        shape.strokeColor = stroke
+        shape.fillColor = fill
+        shape.lineWidth = 3.8
+        shape.lineCap = .round
+        shape.lineJoin = .round
+        annotationsLayer.addSublayer(shape)
+    }
+
+    private func makeArrowLayer(from start: CGPoint, to end: CGPoint, stroke: CGColor, lineWidth: CGFloat = 3.8) -> CAShapeLayer {
         let path = CGMutablePath()
         path.move(to: start)
         path.addLine(to: end)
@@ -328,34 +380,46 @@ final class CanopyOverlay {
         layer.path = path
         layer.strokeColor = stroke
         layer.fillColor = nil
-        layer.lineWidth = 3.5
+        layer.lineWidth = lineWidth
         layer.lineCap = .round
         layer.lineJoin = .round
         return layer
     }
 
-    private func addPillLabel(_ text: String, at origin: CGPoint, color: NSColor) {
+    private func addPillLabel(
+        _ text: String,
+        at origin: CGPoint,
+        color: NSColor,
+        lightText: Bool,
+        screenSize: CGSize
+    ) {
         let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: NSColor.black,
+            .foregroundColor: lightText ? NSColor.white : NSColor.black,
         ]
         let measured = (text as NSString).size(withAttributes: attrs)
-        let pillW = min(380, ceil(measured.width) + 20)
+        let pillW = min(380, ceil(measured.width) + 22)
         let pillH = ceil(measured.height) + 10
 
+        let clampedX = min(max(12, origin.x), max(12, screenSize.width - pillW - 12))
+        let clampedY = min(max(12, origin.y), max(12, screenSize.height - pillH - 32))
+
         let bg = CALayer()
-        bg.frame = CGRect(x: max(12, origin.x), y: max(12, origin.y), width: pillW, height: pillH)
-        bg.backgroundColor = color.withAlphaComponent(0.94).cgColor
+        bg.frame = CGRect(x: clampedX, y: clampedY, width: pillW, height: pillH)
+        bg.backgroundColor = color.withAlphaComponent(0.95).cgColor
         bg.cornerRadius = pillH / 2
+        bg.borderWidth = 1.2
+        bg.borderColor = (lightText ? NSColor.white.withAlphaComponent(0.35) : NSColor.black.withAlphaComponent(0.22)).cgColor
         bg.shadowColor = NSColor.black.cgColor
-        bg.shadowOpacity = 0.35
-        bg.shadowRadius = 5
+        bg.shadowOpacity = 0.42
+        bg.shadowRadius = 6
+        bg.shadowOffset = CGSize(width: 0, height: -1)
 
         let txt = CATextLayer()
         txt.string = NSAttributedString(string: text, attributes: attrs)
         txt.contentsScale = PrimaryScreen.nsScreen?.backingScaleFactor ?? 2.0
-        txt.frame = CGRect(x: 10, y: 4, width: pillW - 20, height: pillH - 8)
+        txt.frame = CGRect(x: 11, y: 4, width: pillW - 22, height: pillH - 8)
         txt.truncationMode = .end
         bg.addSublayer(txt)
 

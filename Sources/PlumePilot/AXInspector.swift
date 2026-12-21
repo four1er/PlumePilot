@@ -433,11 +433,34 @@ actor AXInspector {
             windowBox: activeSurfaceBox,
             isWindowFullScreen: isWindowFullScreen,
             geometry: geometry,
-            budgetMs: 155
+            budgetMs: 175,
+            maxVisited: 3800
         )
 
         if traversed.merged.count > 4 {
             confirmedSparseAXPIDs.remove(pid)
+        }
+
+        // Budget-Truncation Adaptive Expansion: if a deeply nested SPA (e.g. React `#subgroups` placed deeper than `<footer>`)
+        // hit the initial BFS deadline (`truncatedByBudget == true`), retry once immediately with expanded budget (`380ms / 6800 nodes`)
+        // regardless of how many header/footer controls were already collected!
+        if primaryStandardWin != nil,
+            traversed.truncatedByBudget,
+            !Task.isCancelled
+        {
+            let expanded = traverseWindowRoots(
+                axApp: axApp,
+                initialQueue: queue,
+                focusedElement: focusedElement,
+                windowBox: activeSurfaceBox,
+                isWindowFullScreen: isWindowFullScreen,
+                geometry: geometry,
+                budgetMs: 380,
+                maxVisited: 6800
+            )
+            if expanded.merged.count >= traversed.merged.count {
+                traversed = expanded
+            }
         }
 
         // Lazy DOM/AX reflow resilience: ONLY processes that expose `AXManualAccessibility` / `AXEnhancedUserInterface`
@@ -457,7 +480,8 @@ actor AXInspector {
                 windowBox: activeSurfaceBox,
                 isWindowFullScreen: isWindowFullScreen,
                 geometry: geometry,
-                budgetMs: 155
+                budgetMs: 260,
+                maxVisited: 5200
             )
             if retryTraversed.merged.count > traversed.merged.count {
                 traversed = retryTraversed
@@ -743,26 +767,52 @@ actor AXInspector {
         windowBox: NormalizedRect?,
         isWindowFullScreen: Bool,
         geometry: CaptureGeometry,
-        budgetMs: Int
-    ) -> (merged: [CandidateControl], coverage: AXCoverage, roleDescriptions: [String]) {
+        budgetMs: Int,
+        maxVisited: Int = 3800
+    ) -> (merged: [CandidateControl], coverage: AXCoverage, roleDescriptions: [String], truncatedByBudget: Bool) {
         let maxTotalElements = 130
         let maxRawCollected = 260
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(budgetMs))
-        var queue = initialQueue
+        var overlayQueue: [TraversalItem] = initialQueue.filter { $0.isPopupMenu || $0.isModalOverlay }
+        var contentQueue: [TraversalItem] = initialQueue.filter { !($0.isPopupMenu || $0.isModalOverlay) && $0.inContentArea }
+        var chromeQueue: [TraversalItem] = initialQueue.filter { !($0.isPopupMenu || $0.isModalOverlay) && !$0.inContentArea }
+        var overlayHead = 0
+        var contentHead = 0
+        var chromeHead = 0
         var visited = 0
         var collected: [CandidateControl] = []
         collected.reserveCapacity(180)
         var roleDescByRawRole: [String: String] = [:]
         var uniqueRoleDescs: [String] = []
+        var truncatedByBudget = false
 
-        var head = 0
-        while head < queue.count,
-            visited < 3200,
-            collected.count < maxRawCollected,
-            ContinuousClock.now < deadline
-        {
-            let current = queue[head]
-            head += 1
+        func totalQueued() -> Int {
+            (overlayQueue.count - overlayHead) + (contentQueue.count - contentHead) + (chromeQueue.count - chromeHead)
+        }
+        func popNext() -> TraversalItem? {
+            if overlayHead < overlayQueue.count {
+                let item = overlayQueue[overlayHead]
+                overlayHead += 1
+                return item
+            }
+            if contentHead < contentQueue.count {
+                let item = contentQueue[contentHead]
+                contentHead += 1
+                return item
+            }
+            if chromeHead < chromeQueue.count {
+                let item = chromeQueue[chromeHead]
+                chromeHead += 1
+                return item
+            }
+            return nil
+        }
+
+        while collected.count < maxRawCollected, let current = popNext() {
+            if visited >= maxVisited || ContinuousClock.now >= deadline {
+                truncatedByBudget = true
+                break
+            }
             visited += 1
 
             let node = current.element
@@ -861,24 +911,32 @@ actor AXInspector {
                 let isTransparentWrapper = knownAnonymousWrapper
                     || (preloadedDirectLabel == nil && isAnonymousWrapper(node: node, rawRole: rawRole))
                 let nextDepth = isTransparentWrapper ? current.logicalDepth : (current.logicalDepth + 1)
-                let remainingCap = max(0, 3400 - queue.count)
+                let remainingCap = max(0, (maxVisited + 400) - totalQueued())
                 let isTabOrRow = ["AXRow", "AXCell", "AXTab", "AXRadioButton"].contains(rawRole)
                 let childLimit = isTabOrRow ? 5 : 80
                 let childSlice = children.prefix(min(childLimit, remainingCap))
                 for child in childSlice {
-                    queue.append(
-                        TraversalItem(
-                            element: child,
-                            logicalDepth: nextDepth,
-                            isPopupMenu: entersPopupMenu,
-                            isModalOverlay: entersModal,
-                            inContentArea: entersContent,
-                            clipRect: childClip,
-                            occludingRects: entersPopupMenu ? [] : current.occludingRects
-                        )
+                    let nextItem = TraversalItem(
+                        element: child,
+                        logicalDepth: nextDepth,
+                        isPopupMenu: entersPopupMenu,
+                        isModalOverlay: entersModal,
+                        inContentArea: entersContent,
+                        clipRect: childClip,
+                        occludingRects: entersPopupMenu ? [] : current.occludingRects
                     )
+                    if entersPopupMenu || entersModal {
+                        overlayQueue.append(nextItem)
+                    } else if entersContent {
+                        contentQueue.append(nextItem)
+                    } else {
+                        chromeQueue.append(nextItem)
+                    }
                 }
             }
+        }
+        if !truncatedByBudget && totalQueued() > 0 && collected.count < maxRawCollected {
+            truncatedByBudget = true
         }
 
         // 1. Universal Spatial-Semantic Dominance NMS across all parent/child/duplicate AX candidates
@@ -898,7 +956,7 @@ actor AXInspector {
         )
 
         guard deduplicated.count > maxTotalElements else {
-            return (deduplicated, coverage, uniqueRoleDescs)
+            return (deduplicated, coverage, uniqueRoleDescs, truncatedByBudget)
         }
 
         // 3. Spatial Salience Ranking: ensure focused/menu/modal (Tier 0), tabs/inputs (Tier 1), and main workspace controls (Tier 2)
@@ -926,7 +984,7 @@ actor AXInspector {
             .sorted { $0.idx < $1.idx }
             .map(\.item)
 
-        return (selected, coverage, uniqueRoleDescs)
+        return (selected, coverage, uniqueRoleDescs, truncatedByBudget)
     }
 
     private func activeStandardWindow(of axApp: AXUIElement) -> AXUIElement? {

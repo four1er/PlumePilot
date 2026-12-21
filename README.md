@@ -37,7 +37,7 @@
 | **2D CSG 三层高精度定位** | **Tier 1**：Set-of-Mark `#ID` + **2D 构造实体几何 (CSG)** 最大净空表面求解（自动扣除嵌套子按钮孔洞、折行 `kAXRangeForLine` 拆分与 `AXUIElementCopyElementAtPosition` 命中归属验证）+ `invoke_menu` 菜单零偏移直调；<br/>**Tier 2**：全链路统一 `0..1000 × 0..1000` 归一化坐标 + 截图边缘 `100..900` 视觉刻度标尺；<br/>**Tier 3**：上一拍真实落点洋红色十字准星（`⊕`）视觉本体感觉自纠偏 |
 | **流式神经语音与跨模态纠偏** | macOS 26+ 原生端侧 **`SpeechAnalyzer` / `SpeechTranscriber` + `SpeechDetector` 神经 VAD**（向下兼容 `SFSpeechRecognizer`），实时注入主屏控件词与 `InstalledAppCatalog` 全量本机应用热词，支持分层轮转 N-Best 与低置信度声学片段多模态锚定；**默认高稳态非全双工模式**（零无效投机请求），同时提供实验性**全双工超标量模式**手动切换开关 |
 | **全兼容原生桌面执行** | **双层 IME 免疫文本注入**（单行直接发送硬件 UTF-16 Unicode 字符流，零剪贴板污染；多行/长文本采用串行化事务剪贴板恢复）+ 失焦单行框自愈点击与免菜单行选清空；完整触控板手势相位平滑滚轮；跨屏 `LaunchServices` 可靠激活与副屏目标窗口按需归位主屏 |
-| **冻结核心与闭环核验** | 单轮 `0` 响应死动作硬门禁（`forbiddenDeadActions` + 语义签名防循环）、事务级时间线提交（拒绝中止轮次残留孤儿旁白）、状态感知微批次 `SafetyPolicy`；由 **85 项自动化回归检查与 `FROZEN-A ~ FROZEN-H` 只增不减稳定性契约**守护底座 |
+| **冻结核心与闭环核验** | 单轮 `0` 响应死动作硬门禁（`forbiddenDeadActions` + 语义签名防循环，动态观测周期自动复位）、事务级时间线提交（拒绝中止轮次残留孤儿旁白）、状态感知微批次 `SafetyPolicy`；由 **101 项自动化回归检查与 `FROZEN-A ~ FROZEN-X` 只增不减稳定性契约**守护底座 |
 | **非侵入灵动胶囊与护栏** | 无标题栏顶部居中卡片在实时语音会话中自动收缩为 `436 × 40pt` 单行灵动胶囊（执行期自动鼠标穿透）；默认「实时协作」平时不烦人，密码框硬拒绝读取/代填，支付/删除/外发/高危命令琥珀色高亮必拦（支持直接语音说“确认 / 取消”），双击 `Esc` 随时 0ms 急停 |
 | **多模型后端与全链路看板** | 默认接入极速 **DeepSeek V4.1 Flash (`deepseek-flash` 原生 SSE)**，同时支持 Codex 持久守护进程、OpenAI Responses WebSocket、Anthropic Claude、Google Gemini、Ollama 本地模型及任意 OpenAI 兼容接口；内置 `⌘D` 全链路毫秒级调试看板 |
 
@@ -83,7 +83,7 @@ flowchart TB
    - **跨屏焦点防串扰**：当用户焦点停留在副屏窗口而口头指令操作主屏窗口时，`DesktopActuator` 在滚动、快捷键与输入前会自动校验并激活主屏目标点所属窗口，杜绝键盘/滚轮事件泄漏到副屏。
 
 2. **`PlumeCore` 与 `PlumePilot` 双层解耦**
-   - **`PlumeCore`（零 AppKit 依赖纯逻辑核心）**：封装 `0..1000` 归一化几何与窗口归位计算 (`Geometry.swift`)、2D CSG 可点击表面求解器与窗口/ROI 空间算子 (`Observation.swift`)、微批次动作解析与状态感知 `SafetyPolicy` (`Actions.swift`)、单调撤销水位线门控与分层轮转 N-Best 语音组装器 (`ControlGate.swift`)、确定性轮次/死动作闭环状态机 (`TurnStateMachine.swift`) 以及前缀缓存友好型提示词构建器 (`PromptBuilder.swift`)，可通过 `PlumeChecks` 在无 GUI 环境下秒级完成 **85 项确定性架构与冻结契约回归测试**。
+   - **`PlumeCore`（零 AppKit 依赖纯逻辑核心）**：封装 `0..1000` 归一化几何与窗口归位计算 (`Geometry.swift`)、2D CSG 可点击表面求解器与窗口/ROI 空间算子 (`Observation.swift`)、三通道点击解析与执行契约 (`ClickChannel.swift`)、动作与状态感知 `SafetyPolicy` (`Actions.swift`)、30fps 时序目标追踪 / 2×2 正则化 Lucas-Kanade 光流相位分割 / `TemporalEpistemicGate` (`TemporalObservation.swift`)、单调撤销水位线门控与分层轮转 N-Best 语音组装器 (`ControlGate.swift`)、确定性轮次/死动作闭环状态机 (`TurnStateMachine.swift`) 以及前缀缓存友好型提示词构建器 (`PromptBuilder.swift`)，可通过 `PlumeChecks` 在无 GUI 环境下秒级完成 **101 项确定性架构与冻结契约回归测试**。
    - **`PlumePilot`（macOS 原生实时引擎与宿主）**：负责 `ScreenCaptureKit` `1344×756` (28×28 ViT Patch 对齐) 帧流、零锁争用版本化句柄库 (`ObservationHandleStore`)、后台 `AXInspector` Actor、端侧 ANE `VisionPerception`、因果世界状态热缓存 (`WorldStateCache`)、CoreGraphics 双阶段 `SoMAnnotator`、`SpeechAnalyzer` 流式语音 (`VoiceStream` / `DuplexVoiceCoordinator`)、`ModelRouter` 多后端流式客户端、`DesktopActuator` 硬件事件合成、`InputArbiter` 物理接管仲裁、顶部灵动胶囊 HUD、`CanopyOverlay` 穿透图层与全链路 `DebugPanelView`。
 
 ### 2.3 仓库目录结构
@@ -96,9 +96,9 @@ PlumePilot/
 ├── Resources/
 │   └── Info.plist                 # macOS 应用包配置与 TCC 权限说明 (dev.plumepilot.mac)
 ├── Sources/
-│   ├── PlumeCore/                 # 纯核心域：几何变换、2D CSG 与空间算子、动作与状态感知护栏、轮次状态机、语音组装器、Prompt 构建
-│   ├── PlumePilot/                # macOS 原生层：版本化句柄库、因果感知热缓存、AX+Vision 双模感知、SoM 标注、流式语音、模型路由、执行器、HUD
-│   └── PlumeChecks/               # 85 项核心架构与 FROZEN-A..H 只增不减稳定性契约检查套件
+│   ├── PlumeCore/                 # 纯核心域：几何变换、2D CSG 与空间算子、三通道点击、时序追踪与光流相位门控、动作与护栏、状态机、Prompt 构建
+│   ├── PlumePilot/                # macOS 原生层：版本化句柄库、因果感知热缓存、AX+Vision 双模感知、时序观测器 (TemporalObserver)、SoM 标注、流式语音、模型路由、执行器、HUD
+│   └── PlumeChecks/               # 101 项核心架构与 FROZEN-A..X 只增不减稳定性契约检查套件
 ├── docs/
 │   └── RESEARCH.md                # OpenAI Skydive 机制考证与同类开源桌面 Agent 架构对比
 └── scripts/
@@ -110,7 +110,7 @@ PlumePilot/
 
 ## 三、我们做了哪些核心工程优化
 
-围绕真实多应用桌面轨迹中的**端到端延迟、自绘界面失明、VLM 坐标偏移、输入法冲突、环境底噪误打断与开环空点**六大痛点，我们落地了 8 项通用系统级优化：
+围绕真实多应用桌面轨迹中的**端到端延迟、自绘界面失明、VLM 坐标偏移、输入法冲突、环境底噪误打断、开环空点与高速动态场景丢失**痛点，我们落地了 9 项通用系统级优化：
 
 ### 1. 模型推理与输出协议极速瘦身（端到端提速 ~8×）
 - **热连接预热与原生 SSE 直连**：会话启动瞬间并行向推理端点发起 TLS 连接预热（`/models` 握手约 `160–300ms`，完全藏入会话初始化），默认对接 **DeepSeek V4.1 Flash (`deepseek-flash`)** 并显式关闭冗余思维链 (`"thinking": {"type": "disabled"}`)。
@@ -153,6 +153,12 @@ PlumePilot/
 - 当模型以 `status: "completed"` 执行点击/拖拽/滚动/输入时，引擎在 `240ms` 内检测 `LumaSignature.hasAnyLocalizedFeedback`：即使只有单个按钮高亮或图标切换也能立即判定生效并 `0ms` 收工；若屏幕完全 `0` 变化，则自动唤醒 1 次闭环复核（严格禁止空步谎报完成）。
 - 顶部居中无边框 HUD 在进入实时语音会话后自动收缩为 `436 × 40pt` 单行灵动胶囊，且在每次合成动作执行期间自动开启 `ignoresMouseEvents = true` 与半透明穿透，绝不遮挡屏幕顶部标签栏点击。
 
+### 9. 真实多轮记忆 + 30fps 因果时序观测与认知安全门禁 (`v0.9.0`)
+- **真实多轮 `messages[]` 记忆与语义动作回执**：引入读写分离工具语义、不可变动作回执与前后元素差分 (`UIElementDelta`)，上一帧保留轻量化视觉记忆，大幅提升长链网页与自绘 `<canvas>` 连续操作稳定性；新增单行 `<textarea rows="1">` `clearFirst` 清空重输与双边 `.sparseInterior` OCR 支持。
+- **30s 零拷贝 CoW 环形缓冲 + 2×2 Lucas-Kanade 光流相位分割**：`PrimaryScreenStream` 扩展至 `30s` / `560` 变化帧（静止帧零拷贝共享不挤占预算），配合因果单调水位线 (`causalEpisodeFloorMs`) 杜绝跨轮次误读旧帧；`TemporalMotionGate` 使用按 X 分带的 2×2 正则化 Lucas-Kanade 光流区分纯纵向抬升与横向/弧线交换，结合双尺度模板追踪与清洁静置帧重锚定，精准锁定高速动态目标终态。
+- **`AUTO_REARM` 连续追踪与单局即停契约**：明确区分“帮我玩一局”默认胜负 1 次后自动收敛与显式 `"watch": true` / HUD 连续模式下的 `0ms` 下一局自动重布防；动态观测周期结束后自动调用 `resetLoopHistoryForNewObservedCycle()`，消除连续同位获胜误触 `LOOP_GUARD`。
+- **`TemporalEpistemicGate` 与流式容错优化**：自动连续观测轮次硬拦截未获追踪确认的盲点误点击；增量括号平衡 JSON SSE 早停消除尾部幻觉等待；快速结构化续步保持 `.none` 推理深度，并在上游返回空内容时自动回退重试一次。
+
 ---
 
 ## 四、实测全链路性能表现
@@ -188,7 +194,7 @@ PlumePilot/
 
 ### 5.1 直接下载预编译安装包（GitHub Releases）
 
-可直接前往 [GitHub Releases](https://github.com/four1er/PlumePilot/releases) 下载由 GitHub Actions CI 自动构建的 `.dmg` 或 `.zip` 安装包（同时保留 `v0.6.0` 首版基线与最新 `v0.8.0` 版本供并列对比）：
+可直接前往 [GitHub Releases](https://github.com/four1er/PlumePilot/releases) 下载由 GitHub Actions CI 自动构建的 `.dmg` 或 `.zip` 安装包（同时保留 `v0.6.0` 首版基线、`v0.8.0` 与最新 `v0.9.0` 版本供并列对比）：
 
 ```bash
 # 首次打开 CI 构建的开源 Ad-hoc 签名版时，先清除 macOS 下载隔离属性即可直接运行：
@@ -208,7 +214,7 @@ open /Applications/PlumePilot.app --args --debug
 git clone https://github.com/four1er/PlumePilot.git
 cd PlumePilot
 
-# 2. 运行全部 85 项核心架构与 FROZEN 稳定性契约回归检查（约 2 秒）
+# 2. 运行全部 101 项核心架构与 FROZEN-A..X 稳定性契约回归检查（约 2 秒）
 swift run PlumeChecks
 
 # 3. 编译 Release 二进制、生成图标并打包为 dist/PlumePilot.app
@@ -225,7 +231,7 @@ swift run PlumeChecks
 > ```
 > 这样每次重新打包后，macOS 的「屏幕录制」与「辅助功能」授权都会持久保留，无需重复勾选权限。
 
-### 5.3 安装与启动
+### 5.4 安装与启动
 
 你可以直接运行 `./dist/PlumePilot.app`，或将其拖入 `/Applications`：
 
@@ -237,7 +243,7 @@ open ./dist/PlumePilot.app
 open -a ./dist/PlumePilot.app --args --debug
 ```
 
-### 5.4 配置模型供应商与 API Key
+### 5.5 配置模型供应商与 API Key
 
 `PlumePilot` 不会在任何日志、调试转储或代码库中暴露密钥。支持以下两种安全配置方式：
 
@@ -256,7 +262,7 @@ open -a ./dist/PlumePilot.app --args --debug
 | **OpenAI 兼容接口** | `openai/gpt-4.1` | `OPENAI_COMPATIBLE_API_KEY` | 支持 OpenRouter / Qwen / vLLM 等任意自定义 Base URL |
 | **Ollama 本地模型** | `qwen3-vl:8b` | 无需 API Key | `http://127.0.0.1:11434`（纯本地离线视觉模型） |
 
-### 5.5 首次运行系统权限授予
+### 5.6 首次运行系统权限授予
 
 点击悬浮窗右上角 `⚙️` 打开设置页，上方「系统权限状态」卡片可一键跳转并检查 4 项 macOS 权限：
 1. **屏幕录制（Screen Recording）**：用于 `ScreenCaptureKit` 实时观测主屏画面（自动排除助手自身窗口）。

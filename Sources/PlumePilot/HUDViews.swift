@@ -118,6 +118,22 @@ struct HUDPanelView: View {
                 .foregroundStyle(warnAmber)
             }
 
+            Button(action: session.toggleContinuousWatch) {
+                Image(systemName: session.continuousWatchEnabled ? "eye.fill" : "eye")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(session.continuousWatchEnabled ? accentTeal : .white.opacity(0.75))
+                    .padding(5)
+                    .background(
+                        session.continuousWatchEnabled ? accentTeal.opacity(0.22) : .white.opacity(0.08),
+                        in: Circle()
+                    )
+            }
+            .help(
+                session.continuousWatchEnabled
+                    ? "自动盯屏守望已开启：局部动态停稳后自动追踪，高置信结果自动点击（点击关闭）"
+                    : "开启自动盯屏守望：后台 30fps 检测动态并自动追踪高亮/点击"
+            )
+
             Button {
                 session.isHUDTextExpanded = true
                 session.focusTrigger += 1

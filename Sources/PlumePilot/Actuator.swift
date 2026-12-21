@@ -189,6 +189,17 @@ actor DesktopActuator {
             }
             return ("等待 \(ms)ms 完成", nil)
 
+        case .zoom(let r):
+            return ("局部高清放大定位 (\(r.x),\(r.y) \(r.width)×\(r.height)) 已就绪", nil)
+
+        case .observe(_, _, let minObs, _, _):
+            let slices = max(1, min(minObs, 3000) / 60)
+            for _ in 0..<slices {
+                guard await gate.awaitReady(ticket) else { throw CancellationError() }
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            return ("持续观测完成", nil)
+
         case .openApp(let name):
             let res = try await performOpenApp(name: name, ticket: ticket, gate: gate, geometry: geometry)
             return (res, nil)
@@ -393,11 +404,13 @@ actor DesktopActuator {
             guard gate.admitStep(ticket, condition: !Task.isCancelled) else { throw CancellationError() }
 
             // Safe Single-Line `clearFirst` Guard:
-            // Only send `⌘A + Delete` inside single-line fields (`textfield` / `searchfield` / `combobox` or height <= 85);
-            // NEVER wipe an entire multi-line code/document editor (`textarea` / height > 85)!
+            // Judge multi-line editors by 2D geometry (`height > 85`) or explicit newlines rather than raw HTML tag `textarea`
+            // (Google/modern search bars render as single-line `<textarea rows="1">` with `height ≈ 36–56 <= 85`),
+            // while still protecting real multi-line code/document editors from accidental `⌘A + Delete`!
             if clearFirst {
-                let snapIsMultiLine = (refSnapshot?.role == "textarea") || ((refSnapshot?.box.height ?? 0) > 85)
-                let liveIsMultiLine = (liveFocus.hasEditableFocus && !liveFocus.isSingleLineEditable && liveFocus.editableBoxHeightNorm > 85)
+                let snapIsMultiLine = ((refSnapshot?.box.height ?? 0) > 85)
+                    || (refSnapshot?.value?.contains("\n") == true)
+                let liveIsMultiLine = (liveFocus.hasEditableFocus && liveFocus.editableBoxHeightNorm > 85)
                 if !snapIsMultiLine && !liveIsMultiLine {
                     try postKey(key: "a", modifiers: [.command])
                     try await Task.sleep(for: .milliseconds(22))

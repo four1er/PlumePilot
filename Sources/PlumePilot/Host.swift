@@ -546,6 +546,23 @@ final class AppHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 ),
                 somJPEG.count == stagedJPEG.count
             else { exit(1) }
+
+            // Verify 3×3 Temporal Filmstrip JPEG renderer (`1344×756` composite with trajectory & timestamp badges)
+            let flatBGRA = Array(repeating: UInt8(64), count: TemporalFrameSample.defaultWidth * TemporalFrameSample.defaultHeight * 4)
+            let flatSig = LumaSignature(samples: Array(repeating: 64, count: LumaSignature.count))!
+            let synthSamples = (0..<9).compactMap { idx in
+                TemporalFrameSample(seq: UInt64(idx + 1), elapsedMs: idx * 120, bgra: flatBGRA, signature: flatSig)
+            }
+            let synthAnalysis = TemporalObjectTracker.analyze(frames: synthSamples)
+            guard let filmstripData = TemporalObserver.renderFilmstripJPEG(frames: synthSamples, analysis: synthAnalysis),
+                filmstripData.count > 1000,
+                let zoomedData = SoMAnnotator.renderZoomedROIJPEG(
+                    cgImage: testImg,
+                    roi: NormalizedRect(x: 200, y: 200, width: 320, height: 260),
+                    lastPointerPoint: NormalizedPoint(x: 360, y: 330)
+                ),
+                zoomedData.count > 400
+            else { exit(1) }
         }
 
         // Verify unified InstalledAppCatalog OS-native app resolution (Bundle ID + localized FileManager/Cryptexes Bundle lookup)

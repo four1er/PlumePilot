@@ -1625,6 +1625,1758 @@ func runChecks() async throws {
                 && unmaskedSearchDom.first?.value == "周杰伦"
         )
 
+        // Frozen Contract I: 30fps Spatio-Temporal Continuous Observation — 180-Frame Identical-Cup Shell Game Physics Simulation
+        let observeBatchJSON = """
+        {"steps":[{"action":"click","ref":"4"},{"action":"observe","roi":{"x":160,"y":180,"width":680,"height":620},"minObserveMs":2600,"settleMs":720,"maxWaitMs":15000}],"status":"acting","narration":"点击开始并持续盯屏追踪"}
+        """
+        let parsedObservePlan = try AgentTurnPlan.parse(observeBatchJSON)
+        let observeStepOnly: AgentStep = .observe(
+            roi: NormalizedRect(x: 160, y: 180, width: 680, height: 620),
+            anchors: [],
+            minObserveMs: 2600,
+            settleMs: 720,
+            maxWaitMs: 15000
+        )
+        let observeAllowedInAllModes = SafetyPolicy.evaluate(step: observeStepOnly, context: nil, mode: .copilot) == .allow
+            && SafetyPolicy.evaluate(step: observeStepOnly, context: nil, mode: .confirmEach) == .allow
+            && SafetyPolicy.evaluate(step: observeStepOnly, context: nil, mode: .guideOnly) == .allow
+
+        // Synthesize a 180-frame (`6.0s @ 30fps`, `448×252`) Shell Game round with:
+        // - 3 100% pixel-identical opaque cups at initial normalized centers T1=(300,520), T2=(500,520), T3=(700,520),
+        // - Ball revealed under middle cup T2 (`frames 12..34`),
+        // - 530ms pre-shuffle still pause (`frames 35..50`) + distracting corner clock ticking every 10 frames,
+        // - 6 rapid swaps (`frames 51..146`, 16 frames/swap) including a 100% head-on zero-vertical-offset eclipse (`Swap 3`),
+        //   permuting `(T1@300, T2@500, T3@700)` -> `(T2@300, T3@500, T1@700)`,
+        // - 1,090ms final settled phase (`frames 147..179`).
+        let simW = TemporalFrameSample.defaultWidth
+        let simH = TemporalFrameSample.defaultHeight
+        let simROI = NormalizedRect(x: 160, y: 180, width: 680, height: 620)
+        let dummySig = LumaSignature(samples: Array(repeating: 48, count: LumaSignature.count))!
+
+        // Permutation trace of `(cupT1, cupT2_withBall, cupT3)` in normalized coordinates:
+        let swapsSpec: [(startF: Int, endF: Int, cupA: Int, cupB: Int, arcY: Double)] = [
+            (51, 66, 1, 2, 72.0),   // T2(500->700), T3(700->500)
+            (67, 82, 0, 1, 68.0),   // T1(300->700), T2(700->300)
+            (83, 98, 2, 1, 0.0),    // Head-on zero-offset horizontal eclipse! T3(500->300), T2(300->500)
+            (99, 114, 1, 0, 70.0),  // T2(500->700), T1(700->500)
+            (115, 130, 1, 2, 66.0), // Wide full-table swap across T1@500: T2(700->300), T3(300->700)
+            (131, 146, 0, 2, 74.0), // T1(500->700), T3(700->500) => Final: T2@300, T3@500, T1@700!
+        ]
+        var homeX: [Double] = [300.0, 500.0, 700.0] // current resting X of [T1, T2, T3]
+        var cupCentersPerFrame: [[(x: Double, y: Double)]] = []
+        var activeSwapIdx = 0
+
+        for f in 0..<180 {
+            if activeSwapIdx < swapsSpec.count && f > swapsSpec[activeSwapIdx].endF {
+                let sw = swapsSpec[activeSwapIdx]
+                let tmp = homeX[sw.cupA]
+                homeX[sw.cupA] = homeX[sw.cupB]
+                homeX[sw.cupB] = tmp
+                activeSwapIdx += 1
+            }
+
+            var centers: [(x: Double, y: Double)] = [
+                (homeX[0], 520.0),
+                (homeX[1], 520.0),
+                (homeX[2], 520.0),
+            ]
+            if f >= 12 && f <= 34 {
+                // Middle cup T2 lifts up vertically and lowers back over the ball
+                let phase = Double(f - 12) / Double(34 - 12)
+                let lift = sin(phase * .pi) * 145.0
+                centers[1].y = 520.0 - lift
+            } else if activeSwapIdx < swapsSpec.count {
+                let sw = swapsSpec[activeSwapIdx]
+                if f >= sw.startF && f <= sw.endF {
+                    let t = Double(f - sw.startF) / Double(sw.endF - sw.startF)
+                    let smooth = 0.5 - 0.5 * cos(t * .pi)
+                    let xA0 = homeX[sw.cupA]
+                    let xB0 = homeX[sw.cupB]
+                    let arc = sin(t * .pi) * sw.arcY
+                    centers[sw.cupA] = (xA0 + (xB0 - xA0) * smooth, 520.0 - arc)
+                    centers[sw.cupB] = (xB0 + (xA0 - xB0) * smooth, 520.0 + arc)
+                }
+            }
+            cupCentersPerFrame.append(centers)
+        }
+
+        // Base table buffer (deep emerald felt inside ROI, dark chrome outside)
+        var baseTable = Array(repeating: UInt8(0), count: simW * simH * 4)
+        for py in 0..<simH {
+            for px in 0..<simW {
+                let off = (py * simW + px) * 4
+                let nx = px * 1000 / simW
+                let ny = py * 1000 / simH
+                if nx >= simROI.x && nx <= simROI.x + simROI.width && ny >= simROI.y && ny <= simROI.y + simROI.height {
+                    baseTable[off] = 44     // B
+                    baseTable[off + 1] = 74 // G
+                    baseTable[off + 2] = 32 // R
+                } else {
+                    baseTable[off] = 24
+                    baseTable[off + 1] = 24
+                    baseTable[off + 2] = 26
+                }
+                baseTable[off + 3] = 255
+            }
+        }
+
+        var shellFrames: [TemporalFrameSample] = []
+        shellFrames.reserveCapacity(180)
+        for f in 0..<180 {
+            var buf = baseTable
+            // Distracting ticking corner clock inside top-right of ROI (`800..822, 195..215`)
+            if (f / 10) % 2 == 1 {
+                let cx0 = 802 * simW / 1000
+                let cx1 = 816 * simW / 1000
+                let cy0 = 196 * simH / 1000
+                let cy1 = 210 * simH / 1000
+                for py in cy0...min(simH - 1, cy1) {
+                    for px in cx0...min(simW - 1, cx1) {
+                        let off = (py * simW + px) * 4
+                        buf[off] = 230
+                        buf[off + 1] = 230
+                        buf[off + 2] = 230
+                    }
+                }
+            }
+
+            // Draw bright golden ball at `(500, 532)` during reveal frames `12..34` before drawing cups on top
+            if f >= 12 && f <= 34 {
+                let bx = 500 * simW / 1000
+                let by = 532 * simH / 1000
+                for py in max(0, by - 5)...min(simH - 1, by + 5) {
+                    for px in max(0, bx - 5)...min(simW - 1, bx + 5) where (px - bx) * (px - bx) + (py - by) * (py - by) <= 25 {
+                        let off = (py * simW + px) * 4
+                        buf[off] = 60
+                        buf[off + 1] = 240
+                        buf[off + 2] = 255
+                    }
+                }
+            }
+
+            // Draw the 3 100% pixel-identical terracotta cups (`halfW = 13px, halfH = 15px`)
+            for c in cupCentersPerFrame[f] {
+                let cx = Int((c.x * Double(simW) / 1000.0).rounded())
+                let cy = Int((c.y * Double(simH) / 1000.0).rounded())
+                for dy in -15...15 {
+                    let py = cy + dy
+                    guard py >= 0, py < simH else { continue }
+                    // Trapezoid cup silhouette
+                    let rowHalfW = 10 + (dy + 15) * 4 / 30
+                    for dx in -rowHalfW...rowHalfW {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        let isRim = dy >= 12
+                        buf[off] = isRim ? 72 : 52       // B
+                        buf[off + 1] = isRim ? 140 : 96  // G
+                        buf[off + 2] = isRim ? 238 : 208 // R
+                    }
+                }
+            }
+
+            shellFrames.append(
+                TemporalFrameSample(
+                    seq: UInt64(f + 1),
+                    elapsedMs: f * 33,
+                    width: simW,
+                    height: simH,
+                    bgra: buf,
+                    signature: dummySig
+                )!
+            )
+        }
+
+        var motionStreamSim: [(elapsedMs: Int, motionRatio: Double)] = [(0, 0.0)]
+        for f in 1..<shellFrames.count {
+            let mr = TemporalMotionGate.roiMotionRatio(previous: shellFrames[f - 1], current: shellFrames[f], roi: simROI)
+            motionStreamSim.append((shellFrames[f].elapsedMs, mr))
+        }
+        let midPauseGate = TemporalMotionGate.evaluateStream(
+            samples: Array(motionStreamSim.prefix(49)), // t = 1.58s pre-shuffle pause
+            observeStartMs: 0,
+            minObserveMs: 2600,
+            settleMs: 720,
+            maxWaitMs: 15000
+        )
+        let finalSettleGate = TemporalMotionGate.evaluateStream(
+            samples: motionStreamSim, // t = 5.91s settled (with ticking corner clock!)
+            observeStartMs: 0,
+            minObserveMs: 2600,
+            settleMs: 720,
+            maxWaitMs: 15000
+        )
+
+        let shellAnalysis = TemporalObjectTracker.analyze(
+            frames: shellFrames,
+            roi: simROI,
+            explicitAnchors: [],
+            settledCleanly: finalSettleGate.settledCleanly
+        )
+        let trackedT1 = shellAnalysis.tracks.first { $0.id == "T1" }
+        let trackedT2 = shellAnalysis.tracks.first { $0.id == "T2" }
+        let trackedT3 = shellAnalysis.tracks.first { $0.id == "T3" }
+
+        check(
+            "[FROZEN-I] 30fps TemporalObjectTracker autonomously discovers & tracks 3 identical cups across 6 crossing/eclipse swaps without ID switch, identifies ball-reveal cup T2 -> @(300,520), and ignores corner clock",
+            parsedObservePlan.steps.count == 2
+                && observeAllowedInAllModes
+                && !midPauseGate.shouldFinish
+                && finalSettleGate.shouldFinish && finalSettleGate.settledCleanly
+                && shellAnalysis.tracks.count == 3
+                && shellAnalysis.filmstripFrameIndices.count == 9
+                && trackedT2?.hadPreMotionRevealActivity == true
+                && trackedT1?.hadPreMotionRevealActivity == false
+                && trackedT3?.hadPreMotionRevealActivity == false
+                && trackedT1?.cycleConsistent == true
+                && trackedT2?.cycleConsistent == true
+                && trackedT3?.cycleConsistent == true
+                && abs((trackedT2?.initialCenter.x ?? 0) - 500) <= 18
+                && abs((trackedT2?.finalCenter.x ?? 0) - 300) <= 18
+                && abs((trackedT2?.finalCenter.y ?? 0) - 520) <= 18
+                && abs((trackedT1?.finalCenter.x ?? 0) - 700) <= 18
+                && abs((trackedT3?.finalCenter.x ?? 0) - 500) <= 18
+        )
+
+        // Frozen Contract J: Real-World Web Shell Game Torture Benchmark (Full-Page Navigation Scene Cut + 40.8px Close-Spaced
+        // Shadow-Bridged Cups + Simultaneous All-3-Cup Lift Gem Reveal + 1.3s Pre-Shuffle Pause + End-of-Round Pop-In Banner + 132ms Retrospective Rewind)
+        let webROI = NormalizedRect(x: 180, y: 180, width: 640, height: 560)
+        let webSwaps: [(startF: Int, endF: Int, cupA: Int, cupB: Int, arcY: Double)] = [
+            (105, 118, 1, 2, 54.0), // T2(488->579), T3(579->488)
+            (119, 132, 0, 2, 58.0), // T1(397->488), T3(488->397)
+            (133, 146, 0, 1, 52.0), // T1(488->579), T2(579->488)
+            (147, 160, 2, 0, 48.0), // Wide full-stage swap across T2@488: T3(397->579), T1(579->397)
+            (161, 174, 1, 2, 0.0),  // 100% head-on zero-offset 40.8px close-spaced eclipse! T2(488->579), T3(579->488)
+            (175, 188, 0, 1, 60.0), // T1(397->579), T2(579->397)
+            (189, 202, 1, 2, 54.0), // T2(397->488), T3(488->397) => Final: T3_gem@397, T2@488, T1@579!
+        ]
+        var webHomeX: [Double] = [397.0, 488.0, 579.0]
+        var webCupCenters: [[(x: Double, y: Double)]] = []
+        var webSwapIdx = 0
+
+        for f in 0..<250 {
+            if webSwapIdx < webSwaps.count && f > webSwaps[webSwapIdx].endF {
+                let sw = webSwaps[webSwapIdx]
+                let tmp = webHomeX[sw.cupA]
+                webHomeX[sw.cupA] = webHomeX[sw.cupB]
+                webHomeX[sw.cupB] = tmp
+                webSwapIdx += 1
+            }
+            var centers: [(x: Double, y: Double)] = [
+                (webHomeX[0], 588.0),
+                (webHomeX[1], 588.0),
+                (webHomeX[2], 588.0),
+            ]
+            if f >= 42 && f <= 64 {
+                // ALL THREE cups lift together (exposing empty board under T1/T2 and gem ONLY under right cup T3!)
+                let phase = Double(f - 42) / Double(64 - 42)
+                let lift = sin(phase * .pi) * 128.0
+                centers[0].y = 588.0 - lift
+                centers[1].y = 588.0 - lift
+                centers[2].y = 588.0 - lift
+            } else if webSwapIdx < webSwaps.count {
+                let sw = webSwaps[webSwapIdx]
+                if f >= sw.startF && f <= sw.endF {
+                    let t = Double(f - sw.startF) / Double(sw.endF - sw.startF)
+                    let smooth = 0.5 - 0.5 * cos(t * .pi)
+                    let xA0 = webHomeX[sw.cupA]
+                    let xB0 = webHomeX[sw.cupB]
+                    let arc = sin(t * .pi) * sw.arcY
+                    centers[sw.cupA] = (xA0 + (xB0 - xA0) * smooth, 588.0 - arc)
+                    centers[sw.cupB] = (xB0 + (xA0 - xB0) * smooth, 588.0 + arc)
+                }
+            }
+            webCupCenters.append(centers)
+        }
+
+        var landingPageBuf = Array(repeating: UInt8(0), count: simW * simH * 4)
+        var gameBoardBuf = Array(repeating: UInt8(0), count: simW * simH * 4)
+        for py in 0..<simH {
+            for px in 0..<simW {
+                let off = (py * simW + px) * 4
+                // Landing page ("Play now" dark hero banner + promo layout before scene cut at frame 34)
+                landingPageBuf[off] = UInt8(clamping: 55 + (px % 40))
+                landingPageBuf[off + 1] = UInt8(clamping: 42 + (py % 50))
+                landingPageBuf[off + 2] = 34
+                landingPageBuf[off + 3] = 255
+
+                // Light sage-cream Cleverini game stage (`#EDF3EA`)
+                gameBoardBuf[off] = 234     // B
+                gameBoardBuf[off + 1] = 243 // G
+                gameBoardBuf[off + 2] = 237 // R
+                gameBoardBuf[off + 3] = 255
+            }
+        }
+
+        var webFrames: [TemporalFrameSample] = []
+        webFrames.reserveCapacity(250)
+        for f in 0..<250 {
+            var buf: [UInt8]
+            if f < 34 {
+                buf = landingPageBuf
+            } else {
+                buf = gameBoardBuf
+
+                // Continuous dark drop-shadow skirt beneath each cup (`halfW = 21px` on 40.8px spacing -> bridges all 3 cups!)
+                for c in webCupCenters[f] {
+                    let cx = Int((c.x * Double(simW) / 1000.0).rounded())
+                    let baseY = Int((588.0 * Double(simH) / 1000.0).rounded()) + 10
+                    for dy in -3...3 {
+                        let py = baseY + dy
+                        guard py >= 0, py < simH else { continue }
+                        for dx in -21...21 {
+                            let px = cx + dx
+                            guard px >= 0, px < simW else { continue }
+                            let off = (py * simW + px) * 4
+                            // Translucent ambient shadow (`L1 diff ~72` vs `#EDF3EA`, bridging adjacent cups)
+                            buf[off] = 208
+                            buf[off + 1] = 218
+                            buf[off + 2] = 211
+                        }
+                    }
+                }
+
+                // Emerald-cyan gem ONLY under initial right cup T3 `@(579, 594)` while all 3 cups lift (`frames 42..64`)
+                if f >= 42 && f <= 64 {
+                    let gx = Int((579.0 * Double(simW) / 1000.0).rounded())
+                    let gy = Int((594.0 * Double(simH) / 1000.0).rounded())
+                    for py in max(0, gy - 5)...min(simH - 1, gy + 5) {
+                        for px in max(0, gx - 5)...min(simW - 1, gx + 5) where (px - gx) * (px - gx) + (py - gy) * (py - gy) <= 25 {
+                            let off = (py * simW + px) * 4
+                            buf[off] = 185     // B
+                            buf[off + 1] = 210 // G
+                            buf[off + 2] = 20  // R
+                        }
+                    }
+                }
+
+                // Draw the 3 identical close-spaced cups (`centers 178, 219, 259 px`, body width `25px`, height `24px`)
+                for c in webCupCenters[f] {
+                    let cx = Int((c.x * Double(simW) / 1000.0).rounded())
+                    let cy = Int((c.y * Double(simH) / 1000.0).rounded())
+                    for dy in -12...12 {
+                        let py = cy + dy
+                        guard py >= 0, py < simH else { continue }
+                        let rowHalfW = 9 + (dy + 12) * 3 / 24
+                        for dx in -rowHalfW...rowHalfW {
+                            let px = cx + dx
+                            guard px >= 0, px < simW else { continue }
+                            let off = (py * simW + px) * 4
+                            let isRim = dy >= 9
+                            buf[off] = isRim ? 68 : 54       // B
+                            buf[off + 1] = isRim ? 126 : 98  // G
+                            buf[off + 2] = isRim ? 226 : 198 // R
+                        }
+                    }
+                }
+
+                // End-of-round pop-in instruction banner ("Where is the gem?" dark pill at top of board `frames 206..249`)
+                if f >= 206 {
+                    let bx0 = 425 * simW / 1000
+                    let bx1 = 555 * simW / 1000
+                    let by0 = 275 * simH / 1000
+                    let by1 = 330 * simH / 1000
+                    for py in by0...min(simH - 1, by1) {
+                        for px in bx0...min(simW - 1, bx1) {
+                            let off = (py * simW + px) * 4
+                            buf[off] = 58
+                            buf[off + 1] = 38
+                            buf[off + 2] = 26
+                        }
+                    }
+                }
+            }
+
+            webFrames.append(
+                TemporalFrameSample(
+                    seq: UInt64(1000 + f),
+                    elapsedMs: f * 33,
+                    width: simW,
+                    height: simH,
+                    bgra: buf,
+                    signature: dummySig
+                )!
+            )
+        }
+
+        var webMetricsStream: [TemporalMotionGate.MotionSample] = [
+            TemporalMotionGate.MotionSample(elapsedMs: 0, motionRatio: 0.0)
+        ]
+        for f in 1..<webFrames.count {
+            let refIdx = max(0, f - 2)
+            webMetricsStream.append(
+                TemporalMotionGate.measureMotion(previous: webFrames[refIdx], current: webFrames[f], roi: webROI)
+            )
+        }
+
+        // 1) At t = 2.67s (`frame 81`, exact failure point from user's Turn #4 & Turn #7!) AND t = 3.37s (`frame 102`, after 1.25s still pause):
+        //    Gate MUST NOT prematurely terminate before shuffling!
+        let prematureGateAt2680 = TemporalMotionGate.evaluateMetricsStream(
+            samples: Array(webMetricsStream.prefix(82)),
+            observeStartMs: 0,
+            minObserveMs: 4200,
+            settleMs: 1050,
+            maxWaitMs: 18000
+        )
+        let prematureGateDuringLongRevealPause = TemporalMotionGate.evaluateMetricsStream(
+            samples: Array(webMetricsStream.prefix(103)),
+            observeStartMs: 0,
+            minObserveMs: 1800,
+            settleMs: 720,
+            maxWaitMs: 18000
+        )
+        // 2) At t = 8.21s (`frame 249`, 1.5s after 7-swap shuffle settled): Gate finishes cleanly!
+        let webFinalSettleGate = TemporalMotionGate.evaluateMetricsStream(
+            samples: webMetricsStream,
+            observeStartMs: 0,
+            minObserveMs: 4200,
+            settleMs: 1050,
+            maxWaitMs: 18000
+        )
+        // 3) Retrospective Fast Return (`Turn #9` post-shuffle query at t = 8.08s -> returns at t = 8.21s in 132ms!)
+        let retroFastGate = TemporalMotionGate.evaluateMetricsStream(
+            samples: webMetricsStream,
+            observeStartMs: 8085,
+            minObserveMs: 4200,
+            settleMs: 1050,
+            maxWaitMs: 18000,
+            allowRetrospectiveFastReturn: true
+        )
+
+        let webAnalysis = TemporalObjectTracker.analyze(
+            frames: webFrames,
+            roi: webROI,
+            explicitAnchors: [],
+            settledCleanly: webFinalSettleGate.settledCleanly
+        )
+        let webT1 = webAnalysis.tracks.first { $0.id == "T1" }
+        let webT2 = webAnalysis.tracks.first { $0.id == "T2" }
+        let webT3 = webAnalysis.tracks.first { $0.id == "T3" }
+
+        check(
+            "[FROZEN-J] Scene-cut-aware gate survives 76% page load + 1.3s pre-shuffle pause, Watershed splits 40.8px shadow-bridged cups, prunes end pop-in banner, tracks all-3-cup-lift gem T3 @(579,588)->@(397,588), and supports 132ms retrospective rewind",
+            !prematureGateAt2680.shouldFinish
+                && !prematureGateDuringLongRevealPause.shouldFinish
+                && webFinalSettleGate.shouldFinish && webFinalSettleGate.settledCleanly
+                && retroFastGate.shouldFinish && retroFastGate.settledCleanly
+                && webAnalysis.tracks.count == 3
+                && webAnalysis.preShuffleFrameIndex == 104
+                && webT3?.hadPreMotionRevealActivity == true
+                && webT1?.hadPreMotionRevealActivity == false
+                && webT2?.hadPreMotionRevealActivity == false
+                && (webT3?.confidence ?? 0) >= 0.75
+                && abs((webT3?.initialCenter.x ?? 0) - 579) <= 16
+                && abs((webT3?.finalCenter.x ?? 0) - 397) <= 16
+                && abs((webT3?.finalCenter.y ?? 0) - 588) <= 16
+                && abs((webT2?.finalCenter.x ?? 0) - 488) <= 16
+                && abs((webT1?.finalCenter.x ?? 0) - 579) <= 16
+        )
+
+        // Frozen Contract K:
+        // 1) Pre-Raised Cups (`Y = 506`) + Static Open Gem on Table (`Y = 605`) + Direct Lowering Into 6 Consecutive Flat CSS `translateX`
+        //    (`arcY = 2.0` norm = `0.5px`) Co-Planar Swaps (including 3-cup wide horizontal eclipse) with 100% Forward-Backward Cycle Consistency;
+        // 2) Rectangular PDF Diagram Ellipse Annotation Geometry (`resolvedNormalizedRect`) & All-Mode `annotations` Prompt Contract.
+        let clevSwaps: [(startF: Int, endF: Int, cupA: Int, cupB: Int, arcY: Double)] = [
+            (55, 68, 0, 1, 2.0),   // Flat adjacent swap: T1(397->488), T2(488->397)
+            (69, 82, 0, 2, 2.0),   // Flat adjacent swap: T1(488->579), T3(579->488)
+            (83, 96, 1, 2, 2.0),   // Flat adjacent swap: T2(397->488), T3(488->397)
+            (97, 112, 0, 2, 2.0),  // Flat 3-cup wide co-planar eclipse across T2@488: T1(579->397), T3(397->579)
+            (113, 126, 0, 1, 2.0), // Flat adjacent swap: T1(397->488), T2(488->397)
+            (127, 140, 0, 2, 2.0), // Flat adjacent swap: T1(488->579), T3(579->488) => Final: T1_gem@579, T2@397, T3@488!
+        ]
+        var clevHomeX: [Double] = [397.0, 488.0, 579.0]
+        var clevCupCenters: [[(x: Double, y: Double)]] = []
+        var clevSwapIdx = 0
+
+        for f in 0..<186 {
+            if clevSwapIdx < clevSwaps.count && f > clevSwaps[clevSwapIdx].endF {
+                let sw = clevSwaps[clevSwapIdx]
+                let tmp = clevHomeX[sw.cupA]
+                clevHomeX[sw.cupA] = clevHomeX[sw.cupB]
+                clevHomeX[sw.cupB] = tmp
+                clevSwapIdx += 1
+            }
+            var centers: [(x: Double, y: Double)] = [
+                (clevHomeX[0], 605.0),
+                (clevHomeX[1], 605.0),
+                (clevHomeX[2], 605.0),
+            ]
+            if f <= 38 {
+                // Exact Cleverini opening state (`Turn #35`): all 3 cups start ALREADY suspended at `Y = 506` with zero motion!
+                centers[0].y = 506.0
+                centers[1].y = 506.0
+                centers[2].y = 506.0
+            } else if f <= 54 {
+                // Seamless vertical descent onto table `Y = 605` right before horizontal swaps start at `f = 55` (zero pre-shuffle pause!)
+                let t = Double(f - 39) / Double(54 - 39)
+                let smooth = 0.5 - 0.5 * cos(t * .pi)
+                let curY = 506.0 + (605.0 - 506.0) * smooth
+                centers[0].y = curY
+                centers[1].y = curY
+                centers[2].y = curY
+            } else if clevSwapIdx < clevSwaps.count {
+                let sw = clevSwaps[clevSwapIdx]
+                if f >= sw.startF && f <= sw.endF {
+                    let t = Double(f - sw.startF) / Double(sw.endF - sw.startF)
+                    let smooth = 0.5 - 0.5 * cos(t * .pi)
+                    let xA0 = clevHomeX[sw.cupA]
+                    let xB0 = clevHomeX[sw.cupB]
+                    let arc = sin(t * .pi) * sw.arcY
+                    centers[sw.cupA] = (xA0 + (xB0 - xA0) * smooth, 605.0 - arc)
+                    centers[sw.cupB] = (xB0 + (xA0 - xB0) * smooth, 605.0 + arc)
+                }
+            }
+            clevCupCenters.append(centers)
+        }
+
+        var clevFrames: [TemporalFrameSample] = []
+        clevFrames.reserveCapacity(186)
+        for f in 0..<186 {
+            var buf = gameBoardBuf
+
+            // Continuous ambient shadow beneath each cup on table
+            for c in clevCupCenters[f] {
+                let cx = Int((c.x * Double(simW) / 1000.0).rounded())
+                let baseY = Int((605.0 * Double(simH) / 1000.0).rounded()) + 10
+                for dy in -3...3 {
+                    let py = baseY + dy
+                    guard py >= 0, py < simH else { continue }
+                    for dx in -21...21 {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        buf[off] = 208
+                        buf[off + 1] = 218
+                        buf[off + 2] = 211
+                    }
+                }
+            }
+
+            // Static open gem sitting completely still at `(397, 605)` from `frame 0` until descending cup `T1` covers it (`f <= 50`)!
+            if f <= 50 {
+                let gx = Int((397.0 * Double(simW) / 1000.0).rounded())
+                let gy = Int((605.0 * Double(simH) / 1000.0).rounded())
+                for py in max(0, gy - 5)...min(simH - 1, gy + 5) {
+                    for px in max(0, gx - 5)...min(simW - 1, gx + 5) where (px - gx) * (px - gx) + (py - gy) * (py - gy) <= 25 {
+                        let off = (py * simW + px) * 4
+                        buf[off] = 192     // B
+                        buf[off + 1] = 212 // G
+                        buf[off + 2] = 24  // R
+                    }
+                }
+            }
+
+            // Draw the 3 identical cups (occluding the gem as `T1` lowers onto `(397, 605)`)
+            for c in clevCupCenters[f] {
+                let cx = Int((c.x * Double(simW) / 1000.0).rounded())
+                let cy = Int((c.y * Double(simH) / 1000.0).rounded())
+                for dy in -12...12 {
+                    let py = cy + dy
+                    guard py >= 0, py < simH else { continue }
+                    let rowHalfW = 9 + (dy + 12) * 3 / 24
+                    for dx in -rowHalfW...rowHalfW {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        let isRim = dy >= 9
+                        buf[off] = isRim ? 68 : 54
+                        buf[off + 1] = isRim ? 126 : 98
+                        buf[off + 2] = isRim ? 226 : 198
+                    }
+                }
+            }
+
+            clevFrames.append(
+                TemporalFrameSample(
+                    seq: UInt64(2000 + f),
+                    elapsedMs: f * 33,
+                    width: simW,
+                    height: simH,
+                    bgra: buf,
+                    signature: dummySig
+                )!
+            )
+        }
+
+        let clevAnalysis = TemporalObjectTracker.analyze(
+            frames: clevFrames,
+            roi: webROI,
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let clevT1 = clevAnalysis.tracks.first { $0.id == "T1" }
+        let clevT2 = clevAnalysis.tracks.first { $0.id == "T2" }
+        let clevT3 = clevAnalysis.tracks.first { $0.id == "T3" }
+
+        let pdfCirclePlan = try AgentTurnPlan.parse(
+            #"{"steps":[],"status":"completed","narration":"已圈出架构图","annotations":[{"kind":"circle","x":320,"y":175,"width":350,"height":470,"text":"Figure 1"}]}"#
+        )
+        let pdfCircleRect = pdfCirclePlan.annotations.first?.resolvedNormalizedRect()
+        let pointCircleRect = OverlayAnnotation(kind: .circle, x: 488, y: 588).resolvedNormalizedRect(defaultPointSize: 76)
+        let copilotAnnotationContract = PromptBuilder.systemInstruction(mode: .copilot)
+
+        check(
+            "[FROZEN-K] Triple-invariant column reveal detects static open gem under pre-raised cup T1 @(397,506), silhouette edge tracker preserves 100% cycle-consistent IDs across 6 flat co-planar CSS eclipses -> @(579,605), and PDF rectangular circle annotations preserve full [x,y,w,h] ellipse bounds",
+            clevAnalysis.tracks.count == 3
+                && clevT1?.hadPreMotionRevealActivity == true
+                && clevT2?.hadPreMotionRevealActivity == false
+                && clevT3?.hadPreMotionRevealActivity == false
+                && clevT1?.cycleConsistent == true
+                && clevT2?.cycleConsistent == true
+                && clevT3?.cycleConsistent == true
+                && abs((clevT1?.initialCenter.x ?? 0) - 397) <= 16
+                && abs((clevT1?.initialCenter.y ?? 0) - 506) <= 16
+                && abs((clevT1?.finalCenter.x ?? 0) - 579) <= 16
+                && abs((clevT1?.finalCenter.y ?? 0) - 605) <= 16
+                && abs((clevT2?.finalCenter.x ?? 0) - 397) <= 16
+                && abs((clevT3?.finalCenter.x ?? 0) - 488) <= 16
+                && pdfCircleRect == NormalizedRect(x: 320, y: 175, width: 350, height: 470)
+                && pointCircleRect == NormalizedRect(x: 450, y: 550, width: 76, height: 76)
+                && copilotAnnotationContract.contains("annotations")
+                && copilotAnnotationContract.contains("circumscribing ellipse")
+                && PromptBuilder.compactJSONContract.contains("\"annotations\"")
+        )
+
+        // Frozen Contract L (Option B Universal Foundation):
+        // 1) Huge interior vertical gap (`Y=209..677`) triggers `.sparseInterior` OCR fallback + 4-cell subtle SPA delta triggers `isMaterialChange`;
+        // 2) Cross-modal `EntityGrounder` resolves spoken repetitions/acronyms (`"tripe AI"`, `"三个A一个I"`, `"I triple E"`, `"072027"`) with zero hardcoded pairs
+        //    and `extractSceneVocabulary()` captures concise `link` entities (`"AAAI"`);
+        // 3) De-diluted `Channel A` payload mass detects a tiny 3×3/4×4 gem inside a tall hovering-cup column & emits anti-center-bias warning when unlocked;
+        // 4) `zoom` two-stage ROI primitive & optional `"watch":true` parse safely and inject `ON-SCREEN ENTITY MATCHES` in dynamic suffix.
+        let spaWin = NormalizedRect(x: 150, y: 50, width: 700, height: 780)
+        var spaGapBoxes: [NormalizedRect] = [
+            NormalizedRect(x: 165, y: 81, width: 20, height: 18),
+            NormalizedRect(x: 265, y: 81, width: 90, height: 18),
+            NormalizedRect(x: 488, y: 81, width: 90, height: 18),
+            NormalizedRect(x: 166, y: 120, width: 24, height: 22),
+            NormalizedRect(x: 478, y: 120, width: 160, height: 22),
+            NormalizedRect(x: 230, y: 166, width: 90, height: 22),
+            NormalizedRect(x: 246, y: 200, width: 110, height: 20), // grazes top of mainCanvas (`Y=209`)
+            NormalizedRect(x: 354, y: 670, width: 110, height: 20), // grazes bottom of mainCanvas (`Y=677`)
+            NormalizedRect(x: 484, y: 703, width: 90, height: 20),
+            NormalizedRect(x: 614, y: 729, width: 90, height: 20),
+        ]
+        let spaGapCoverage = SceneGraphGeometry.computeAXCoverage(controlBoxes: spaGapBoxes, windowBox: spaWin)
+        spaGapBoxes.append(NormalizedRect(x: 180, y: 345, width: 80, height: 24)) // link inside middle
+        spaGapBoxes.append(NormalizedRect(x: 180, y: 455, width: 80, height: 24))
+        let spaFilledCoverage = SceneGraphGeometry.computeAXCoverage(controlBoxes: spaGapBoxes, windowBox: spaWin)
+
+        var spaTextDeltaGrid = baseGrid
+        for idx in [198, 230, 262, 294] { spaTextDeltaGrid[idx] = 118 } // 4 thin cells (`0.69%` area), `peakDelta = 18`
+        let sigSPAText = LumaSignature(samples: spaTextDeltaGrid)!
+
+        let venueCtx = UIContextSnapshot(
+            observationID: 99,
+            frontmostApp: "Google Chrome",
+            pid: 99,
+            windowTitle: "Venues | OpenReview - Google Chrome",
+            windowBox: spaWin,
+            runningApps: ["Google Chrome"],
+            elements: [
+                UIElementSnapshot(ref: "55", role: "link", label: "3DV", box: NormalizedRect(x: 320, y: 770, width: 35, height: 20)),
+                UIElementSnapshot(ref: "56", role: "link", label: "AAAI", box: NormalizedRect(x: 360, y: 770, width: 40, height: 20)),
+                UIElementSnapshot(ref: "57", role: "link", label: "AABI", box: NormalizedRect(x: 402, y: 770, width: 40, height: 20)),
+                UIElementSnapshot(ref: "58", role: "link", label: "IEEE", box: NormalizedRect(x: 450, y: 770, width: 40, height: 20)),
+                UIElementSnapshot(ref: "59", role: "link", label: "AAAI 2027", box: NormalizedRect(x: 180, y: 340, width: 65, height: 22)),
+            ]
+        )
+        let matchTripe = EntityGrounder.matchOnScreenEntities(
+            utterance: "点击 tripe AI。",
+            alternatives: ["点击 traple AI。", "点击 triple AI。"],
+            in: venueCtx
+        )
+        let matchSpelled = EntityGrounder.matchOnScreenEntities(
+            utterance: "对，就是那三个 A一个 I的那一个。",
+            in: venueCtx
+        )
+        let matchIEEE = EntityGrounder.matchOnScreenEntities(utterance: "点一下 I triple E", in: venueCtx)
+        let matchYearNoise = EntityGrounder.matchOnScreenEntities(utterance: "072027。", in: venueCtx)
+        let venueVocab = venueCtx.extractSceneVocabulary()
+
+        // Tiny subtle gem (`r = 2` -> ~13px, moderate contrast `dSettled ~ 92`) inside tall `47px` hovering column (`Y=506 -> Y=605`)
+        var tinyGemFrames: [TemporalFrameSample] = []
+        tinyGemFrames.reserveCapacity(120)
+        for f in 0..<120 {
+            var buf = gameBoardBuf
+            var ys = [605.0, 605.0, 605.0]
+            var xs = [397.0, 488.0, 579.0]
+            if f <= 30 {
+                ys = [506.0, 506.0, 506.0]
+            } else if f <= 46 {
+                let t = Double(f - 31) / 15.0
+                let cy = 506.0 + (605.0 - 506.0) * (0.5 - 0.5 * cos(t * .pi))
+                ys = [cy, cy, cy]
+            } else if f >= 47 && f <= 66 {
+                let t = Double(f - 47) / 19.0
+                let s = 0.5 - 0.5 * cos(t * .pi)
+                xs = [397.0, 488.0 + (579.0 - 488.0) * s, 579.0 + (488.0 - 579.0) * s]
+            } else if f > 66 {
+                xs = [397.0, 579.0, 488.0]
+            }
+            if f <= 42 {
+                let gx = Int((579.0 * Double(simW) / 1000.0).rounded())
+                let gy = Int((605.0 * Double(simH) / 1000.0).rounded())
+                for py in max(0, gy - 2)...min(simH - 1, gy + 2) {
+                    for px in max(0, gx - 2)...min(simW - 1, gx + 2) where (px - gx) * (px - gx) + (py - gy) * (py - gy) <= 4 {
+                        let off = (py * simW + px) * 4
+                        buf[off] = 205     // subtle teal-blue gem on light `#EDF3EA`
+                        buf[off + 1] = 220
+                        buf[off + 2] = 138
+                    }
+                }
+            }
+            for i in 0..<3 {
+                let cx = Int((xs[i] * Double(simW) / 1000.0).rounded())
+                let cy = Int((ys[i] * Double(simH) / 1000.0).rounded())
+                for dy in -12...12 {
+                    let py = cy + dy
+                    guard py >= 0, py < simH else { continue }
+                    let rowHalfW = 9 + (dy + 12) * 3 / 24
+                    for dx in -rowHalfW...rowHalfW {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        buf[off] = dy >= 9 ? 68 : 54
+                        buf[off + 1] = dy >= 9 ? 126 : 98
+                        buf[off + 2] = dy >= 9 ? 226 : 198
+                    }
+                }
+            }
+            tinyGemFrames.append(TemporalFrameSample(seq: UInt64(3000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let tinyGemAnalysis = TemporalObjectTracker.analyze(frames: tinyGemFrames, roi: webROI, explicitAnchors: [], settledCleanly: true)
+        let tinyGemWinner = tinyGemAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+
+        // Unlocked reveal sequence (no gem at all, all 3 cups move symmetrically) -> must warn against guessing middle cup!
+        var noGemFrames: [TemporalFrameSample] = []
+        noGemFrames.reserveCapacity(90)
+        for f in 0..<90 {
+            var buf = gameBoardBuf
+            var xs = [397.0, 488.0, 579.0]
+            if f >= 10 && f <= 30 {
+                let s = 0.5 - 0.5 * cos((Double(f - 10) / 20.0) * .pi)
+                xs = [397.0 + (488.0 - 397.0) * s, 488.0 + (397.0 - 488.0) * s, 579.0]
+            } else if f > 30 {
+                xs = [488.0, 397.0, 579.0]
+            }
+            for x in xs {
+                let cx = Int((x * Double(simW) / 1000.0).rounded())
+                let cy = Int((605.0 * Double(simH) / 1000.0).rounded())
+                for dy in -12...12 {
+                    let py = cy + dy
+                    guard py >= 0, py < simH else { continue }
+                    let rowHalfW = 9 + (dy + 12) * 3 / 24
+                    for dx in -rowHalfW...rowHalfW {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        buf[off] = 54; buf[off + 1] = 98; buf[off + 2] = 198
+                    }
+                }
+            }
+            noGemFrames.append(TemporalFrameSample(seq: UInt64(4000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let noGemAnalysis = TemporalObjectTracker.analyze(frames: noGemFrames, roi: webROI, explicitAnchors: [], settledCleanly: true)
+
+        let zoomPlan = try AgentTurnPlan.parse(
+            #"{"steps":[{"action":"zoom","roi":{"x":150,"y":280,"width":220,"height":240}}],"status":"acting","narration":"放大定位","watch":true}"#
+        )
+        let suffixPrompt = try PromptBuilder.buildTurnPrompt(
+            timeline: ConversationTimeline(),
+            activeGoal: "点击 tripe AI",
+            entityMatches: matchTripe,
+            uiContext: venueCtx,
+            frameID: 1,
+            hasReferenceFrame: false,
+            incrementalOnly: false
+        )
+        let elemIdx = suffixPrompt.range(of: "=== UI ELEMENTS")?.lowerBound
+        let matchIdx = suffixPrompt.range(of: "=== ON-SCREEN ENTITY MATCHES")?.lowerBound
+
+        check(
+            "[FROZEN-L] SPA vertical gap OCR fallback + subtle 4-cell luma wakeup, cross-modal EntityGrounder ('tripe AI'/'三个A一个I'/'I triple E'/'072027') + link vocab, de-diluted tiny-gem reveal mass + anti-center-bias warning, and zoom/watch contract",
+            spaGapCoverage == .sparseInterior
+                && spaFilledCoverage == .rich
+                && sigSPAText.diff(from: sigA).isMaterialChange
+                && matchTripe.first?.ref == "56"
+                && matchSpelled.first?.ref == "56"
+                && matchIEEE.first?.ref == "58"
+                && matchYearNoise.first?.ref == "59"
+                && venueVocab.contains("AAAI")
+                && tinyGemWinner?.id == "T3"
+                && tinyGemAnalysis.hasHighConfidenceRevealWinner
+                && !noGemAnalysis.hasHighConfidenceRevealWinner
+                && noGemAnalysis.promptReport.contains("严禁盲猜中间位置")
+                && zoomPlan.watch == true
+                && zoomPlan.steps.count == 1
+                && SafetyPolicy.evaluate(step: zoomPlan.steps[0], context: venueCtx, mode: .guideOnly) == .allow
+                && !zoomPlan.steps[0].isSafeCoSpeechPrefixStep
+                && elemIdx != nil && matchIdx != nil && elemIdx! < matchIdx!
+        )
+
+        // [FROZEN-M] Live-filmstrip regression guarantees (derived directly from real 133410 Cleverini & 133507/133535 SilverGames traces):
+        // 1) Perimeter sidebars + navbar + footer surrounding an empty `<canvas>` hole -> `.sparseInterior` so Vision OCR runs for `"Play"`;
+        // 2) Mid-shuffle start (frame 0 already moving, checkered black-white cups, zero ball) -> refuses to hallucinate `★`;
+        // 3) Empty moving cup anti-aliased `(bg -> cup)` blend pixels score 0 false payload while a real green gem keeps strong SNR;
+        // 4) Huge vertical arc (`Δy ≈ 180` norm) near the ROI bottom edge tracks cleanly without clipping, keeps tight zoomed `focusROI` (`width < 700`),
+        //    and preserves EVEN global swap-count parity (`sum(swaps) % 2 == 0`).
+        let silverWin = NormalizedRect(x: 155, y: 70, width: 660, height: 685)
+        let silverBoxes: [NormalizedRect] = [
+            NormalizedRect(x: 210, y: 155, width: 60, height: 18),
+            NormalizedRect(x: 340, y: 155, width: 60, height: 18),
+            NormalizedRect(x: 470, y: 155, width: 60, height: 18),
+            NormalizedRect(x: 600, y: 155, width: 60, height: 18),
+            NormalizedRect(x: 185, y: 245, width: 42, height: 22),
+            NormalizedRect(x: 185, y: 410, width: 42, height: 22),
+            NormalizedRect(x: 185, y: 575, width: 42, height: 22),
+            NormalizedRect(x: 755, y: 245, width: 42, height: 22),
+            NormalizedRect(x: 755, y: 410, width: 42, height: 22),
+            NormalizedRect(x: 755, y: 575, width: 42, height: 22),
+            NormalizedRect(x: 240, y: 725, width: 32, height: 20),
+            NormalizedRect(x: 700, y: 725, width: 32, height: 20),
+        ]
+        let silverCoverage = SceneGraphGeometry.computeAXCoverage(controlBoxes: silverBoxes, windowBox: silverWin)
+
+        func drawCheckeredCup(buf: inout [UInt8], cx: Int, cy: Int, hw: Int, hh: Int, bgB: Int, bgG: Int, bgR: Int) {
+            for dy in -hh...hh {
+                let py = cy + dy
+                guard py >= 0, py < simH else { continue }
+                for dx in -hw...hw {
+                    let px = cx + dx
+                    guard px >= 0, px < simW else { continue }
+                    let off = (py * simW + px) * 4
+                    let isBorder = (abs(dx) == hw || abs(dy) == hh)
+                    let isLight = ((dx + hw) / 3 + (dy + hh) / 3) % 2 == 0
+                    let cb = isLight ? 236 : 16
+                    let cg = isLight ? 236 : 16
+                    let cr = isLight ? 236 : 16
+                    if isBorder {
+                        // 50% anti-aliased edge blend against green felt background
+                        buf[off] = UInt8((cb + bgB) / 2)
+                        buf[off + 1] = UInt8((cg + bgG) / 2)
+                        buf[off + 2] = UInt8((cr + bgR) / 2)
+                    } else {
+                        buf[off] = UInt8(cb)
+                        buf[off + 1] = UInt8(cg)
+                        buf[off + 2] = UInt8(cr)
+                    }
+                }
+            }
+        }
+        var midShuffleFrames: [TemporalFrameSample] = []
+        let feltB = 88, feltG = 100, feltR = 45
+        for f in 0..<45 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = UInt8(feltB); buf[p + 1] = UInt8(feltG); buf[p + 2] = UInt8(feltR); p += 4
+            }
+            let c1x: Int, c1y: Int, c2x: Int, c2y: Int, c3x: Int, c3y: Int
+            if f < 22 {
+                let t = Double(f) / 22.0
+                c1x = 188 + Int((t * 36.0).rounded())
+                c1y = 139 + Int((sin(t * .pi) * 20.0).rounded())
+                c2x = 224 - Int((t * 36.0).rounded())
+                c2y = 124 + Int((t * 15.0).rounded())
+                c3x = 236 + Int((t * 12.0).rounded())
+                c3y = 152 - Int((t * 13.0).rounded())
+            } else {
+                c1x = 224; c1y = 139; c2x = 188; c2y = 139; c3x = 248; c3y = 139
+            }
+            drawCheckeredCup(buf: &buf, cx: c1x, cy: c1y, hw: 9, hh: 12, bgB: feltB, bgG: feltG, bgR: feltR)
+            drawCheckeredCup(buf: &buf, cx: c2x, cy: c2y, hw: 9, hh: 12, bgB: feltB, bgG: feltG, bgR: feltR)
+            drawCheckeredCup(buf: &buf, cx: c3x, cy: c3y, hw: 9, hh: 12, bgB: feltB, bgG: feltG, bgR: feltR)
+            midShuffleFrames.append(TemporalFrameSample(seq: UInt64(5000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let midShuffleAnalysis = TemporalObjectTracker.analyze(
+            frames: midShuffleFrames,
+            roi: NormalizedRect(x: 230, y: 150, width: 560, height: 560),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+
+        // Cleverini-style purple tray + green gem + anti-aliased orange cups + deep vertical arc near ROI bottom (`y=685` inside `roiMaxY=710`)
+        var deepArcFrames: [TemporalFrameSample] = []
+        let trayB = 95, trayG = 50, trayR = 115
+        let cupB = 45, cupG = 130, cupR = 240
+        for f in 0..<78 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = UInt8(trayB); buf[p + 1] = UInt8(trayG); buf[p + 2] = UInt8(trayR); p += 4
+            }
+            let xs: [Int]
+            let ys: [Int]
+            let showGem: Bool
+            if f < 14 {
+                xs = [177, 217, 258]
+                ys = [127, 127, 127]
+                showGem = true
+            } else if f < 22 {
+                let t = Double(f - 14) / 8.0
+                let curY = 127 + Int((t * 25.0).rounded())
+                xs = [177, 217, 258]
+                ys = [curY, curY, curY]
+                showGem = f < 18
+            } else if f < 56 {
+                // Swap leftmost cup (177) and rightmost cup (258) with huge vertical arc (`130`..`172`, `Δy=42px=167` norm!)
+                let t = Double(f - 22) / 34.0
+                let s = t * t * (3.0 - 2.0 * t)
+                let x0 = Int((177.0 + 81.0 * s).rounded())
+                let y0 = Int((152.0 - 22.0 * sin(t * .pi)).rounded())
+                let x2 = Int((258.0 - 81.0 * s).rounded())
+                let y2 = Int((152.0 + 20.0 * sin(t * .pi)).rounded()) // reaches py=172 -> norm 683 inside roiMaxY=710!
+                xs = [x0, 217, x2]
+                ys = [y0, 152, y2]
+                showGem = false
+            } else {
+                xs = [258, 217, 177]
+                ys = [152, 152, 152]
+                showGem = false
+            }
+            if showGem {
+                for dy in -5...5 {
+                    for dx in -5...5 {
+                        let off = ((152 + dy) * simW + (258 + dx)) * 4
+                        buf[off] = 95; buf[off + 1] = 225; buf[off + 2] = 45
+                    }
+                }
+            }
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    let py = cy + dy
+                    guard py >= 0, py < simH else { continue }
+                    for dx in -9...9 {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        let edge = (abs(dx) == 9 || abs(dy) == 10)
+                        if edge {
+                            // 50% anti-aliased edge blend `(bg -> orange)`
+                            buf[off] = UInt8((cupB + trayB) / 2)
+                            buf[off + 1] = UInt8((cupG + trayG) / 2)
+                            buf[off + 2] = UInt8((cupR + trayR) / 2)
+                        } else {
+                            buf[off] = UInt8(cupB); buf[off + 1] = UInt8(cupG); buf[off + 2] = UInt8(cupR)
+                        }
+                    }
+                }
+            }
+            deepArcFrames.append(TemporalFrameSample(seq: UInt64(6000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let deepArcAnalysis = TemporalObjectTracker.analyze(
+            frames: deepArcFrames,
+            roi: NormalizedRect(x: 290, y: 380, width: 420, height: 330),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let deepArcWinner = deepArcAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        let deepArcSwapSum = deepArcAnalysis.tracks.reduce(0) { $0 + $1.swapCount }
+        let emptyCupScores = deepArcAnalysis.revealScores.prefix(2)
+
+        check(
+            "[FROZEN-M] SilverGames central-band `<canvas>` gap triggers .sparseInterior OCR, mid-shuffle checkered cups refuse hallucinated ★, anti-aliased edge blends score 0 false payload, and deep vertical arc near ROI bottom tracks with zoomed focusROI + even swap parity",
+            silverCoverage == .sparseInterior
+                && !midShuffleAnalysis.hasHighConfidenceRevealWinner
+                && midShuffleAnalysis.promptReport.contains("未捕获起始显露帧")
+                && deepArcAnalysis.hasHighConfidenceRevealWinner
+                && deepArcWinner?.id == "T3"
+                && deepArcWinner.map { abs($0.finalCenter.x - 395) <= 22 } == true
+                && emptyCupScores.allSatisfy { $0 < 200.0 }
+                && deepArcAnalysis.focusROI.width < 700
+                && deepArcSwapSum % 2 == 0
+                && deepArcAnalysis.tracks.allSatisfy(\.cycleConsistent)
+        )
+
+        // [FROZEN-N] Memory-Native Architecture Guarantees (Clean Refactor Replacing Stateless Patches):
+        // 1) Read-only tools (`zoom`, `observe`, `wait`) are strictly excluded from mutating dead-action penalties & `forbiddenDeadActions`;
+        // 2) Ephemeral `#57` resolves immediately into an immutable semantic receipt (`点击 [text] "Play" @(484,657)`) immune to OCR renumbering;
+        // 3) Before/after `UIElementDelta` detects `"Play"` vanishing and `"Round"`/`"THREE CUPS"` appearing as structural transition evidence;
+        // 4) `AgentHistoryTurn` Option-A retention keeps thumbnail image strictly on turn `N - 1` (`strippingImage()` clears older turns);
+        // 5) `PromptBuilder.buildTurnPrompt` surfaces `LAST ACTION OUTCOME` cleanly without legacy coordinate-nag patches.
+        let beforePlayCtx = UIContextSnapshot(
+            observationID: 18,
+            frontmostApp: "Google Chrome",
+            pid: 100,
+            windowTitle: "SilverGames",
+            elements: [
+                UIElementSnapshot(ref: "57", role: "text", label: "Play", box: NormalizedRect(x: 454, y: 642, width: 60, height: 30)),
+                UIElementSnapshot(ref: "58", role: "text", label: "Wheel of Fortune", box: NormalizedRect(x: 740, y: 635, width: 70, height: 26)),
+            ]
+        )
+        let afterRoundCtx = UIContextSnapshot(
+            observationID: 19,
+            frontmostApp: "Google Chrome",
+            pid: 100,
+            windowTitle: "SilverGames",
+            elements: [
+                UIElementSnapshot(ref: "57", role: "text", label: "Greyhound Racing", box: NormalizedRect(x: 160, y: 635, width: 70, height: 26)),
+                UIElementSnapshot(ref: "54", role: "text", label: "Round", box: NormalizedRect(x: 380, y: 330, width: 52, height: 24)),
+                UIElementSnapshot(ref: "59", role: "text", label: "THREE CUPS", box: NormalizedRect(x: 440, y: 648, width: 90, height: 24)),
+            ]
+        )
+        let clickPlayRef57 = AgentStep.click(ref: "57", x: nil, y: nil, button: .left, count: 1, modifiers: [])
+        let zoomStep = AgentStep.zoom(roi: NormalizedRect(x: 400, y: 560, width: 180, height: 160))
+        let observeStep = AgentStep.observe(roi: nil, anchors: [], minObserveMs: 4200, settleMs: 1050, maxWaitMs: 18000)
+        let waitStep = AgentStep.wait(milliseconds: 800)
+
+        var roSM = TurnStateMachine()
+        _ = roSM.commitGoal("开始玩", isSpoken: false)
+        _ = roSM.recordExecutedBatch(steps: [zoomStep], semanticSignatures: [zoomStep.semanticLoopSignature(in: beforePlayCtx)], hadMaterialVisualChange: false)
+        roSM.recordClosedLoopVerification(steps: [observeStep], semanticSignatures: [observeStep.semanticLoopSignature(in: beforePlayCtx)], regime: .none)
+        _ = roSM.recordExecutedBatch(steps: [waitStep], semanticSignatures: ["wait"], hadMaterialVisualChange: false)
+
+        let immutablePlayReceipt = clickPlayRef57.resolvedSemanticSummary(in: beforePlayCtx)
+        let renumberedAfterReceipt = clickPlayRef57.resolvedSemanticSummary(in: afterRoundCtx)
+        let playToRoundDelta = SceneGraphGeometry.computeElementDelta(before: beforePlayCtx, after: afterRoundCtx)
+
+        let oldTurn = AgentHistoryTurn(userText: "turn 1", imageJPEG: Data([1, 2, 3]), assistantJSON: #"{"steps":[]}"#).strippingImage()
+        let prevTurn = AgentHistoryTurn(userText: "turn 2", imageJPEG: Data([4, 5, 6]), assistantJSON: #"{"steps":[{"action":"click","x":480,"y":655}]}"#)
+        let outcomePrompt = try PromptBuilder.buildTurnPrompt(
+            timeline: ConversationTimeline(),
+            activeGoal: "开始玩",
+            lastActionOutcome: "\(immutablePlayReceipt) 已执行 | 画面显著变化 | \(playToRoundDelta.compactSummary)",
+            uiContext: afterRoundCtx,
+            frameID: 19,
+            hasReferenceFrame: false,
+            incrementalOnly: false
+        )
+
+        check(
+            "[FROZEN-N] Memory-native architecture: read-only tools never trip dead-action penalties, #ref resolves to immutable semantic receipt, UIElementDelta tracks Play→Round transition, Option-A strips older images, and LAST ACTION OUTCOME replaces patches",
+            zoomStep.isReadOnlyObservationTool
+                && observeStep.isReadOnlyObservationTool
+                && waitStep.isReadOnlyObservationTool
+                && !clickPlayRef57.isReadOnlyObservationTool
+                && roSM.ledger.forbiddenDeadActions.isEmpty
+                && roSM.ledger.consecutiveNoEffectRepeats == 0
+                && immutablePlayReceipt.contains("Play")
+                && !immutablePlayReceipt.contains("#57")
+                && immutablePlayReceipt != renumberedAfterReceipt
+                && playToRoundDelta.hasStructuralChange
+                && playToRoundDelta.removedLabels.contains("Play")
+                && playToRoundDelta.addedLabels.contains("THREE CUPS")
+                && oldTurn.imageJPEG == nil
+                && prevTurn.imageJPEG != nil
+                && outcomePrompt.contains("=== LAST ACTION OUTCOME")
+                && outcomePrompt.contains("Play")
+        )
+
+        // [FROZEN-O] Adaptive continuation reasoning & single-source-of-truth multi-turn history prompt:
+        // 1) Turn 1 keeps `.none` for instant fast-path; continuation turns (`historyTurnCount > 0`) auto-upgrade `.none` -> `.low`,
+        //    while explicit `.medium`/`.high` user settings stay untouched;
+        // 2) When real `historyTurns` are active (`hasActiveHistoryTurns == true`), `buildTurnPrompt` omits duplicate `RECENT TIMELINE EVENTS`
+        //    while preserving `LAST ACTION OUTCOME` and `ACTIVE TASK THREAD`.
+        var dupTimeline = ConversationTimeline()
+        dupTimeline.record("user", "开始 play吧")
+        dupTimeline.record("executed", "点击 [text] \"Play\" @(482,656) 已执行")
+        let firstTurnPrompt = try PromptBuilder.buildTurnPrompt(
+            timeline: dupTimeline,
+            activeGoal: "开始 play吧",
+            uiContext: afterRoundCtx,
+            frameID: 19,
+            hasReferenceFrame: false,
+            incrementalOnly: false,
+            hasActiveHistoryTurns: false
+        )
+        let contTurnPrompt = try PromptBuilder.buildTurnPrompt(
+            timeline: dupTimeline,
+            activeGoal: "开始 play吧",
+            lastActionOutcome: "点击 [text] \"Play\" @(482,656) 已执行 | 画面显著变化 | UI变化: 消失=[\"Play\"] | 新增=[\"Round\"]",
+            uiContext: afterRoundCtx,
+            frameID: 19,
+            hasReferenceFrame: false,
+            incrementalOnly: false,
+            hasActiveHistoryTurns: true
+        )
+        check(
+            "[FROZEN-O] Adaptive continuation effort (.none -> .low only when historyTurnCount > 0) and deduplicated single-source multi-turn history prompt",
+            PlannerRequest.effectiveEffortForTurn(configured: .none, historyTurnCount: 0) == .none
+                && PlannerRequest.effectiveEffortForTurn(configured: .none, historyTurnCount: 1) == .low
+                && PlannerRequest.effectiveEffortForTurn(configured: .medium, historyTurnCount: 2) == .medium
+                && PlannerRequest.effectiveEffortForTurn(configured: .high, historyTurnCount: 0) == .high
+                && firstTurnPrompt.contains("=== RECENT TIMELINE EVENTS ===")
+                && !contTurnPrompt.contains("=== RECENT TIMELINE EVENTS ===")
+                && contTurnPrompt.contains("=== LAST ACTION OUTCOME")
+                && contTurnPrompt.contains("=== ACTIVE TASK THREAD ===")
+        )
+
+        // [FROZEN-P] Multi-round continuity regressions (from live Cleverini Round 1→2→3 trace & Turn #356/#366):
+        // 1) Duplicated trailing JSON object (`{"steps":...}  {"steps":...}`) parses cleanly via balanced extraction;
+        // 2) Back-to-back multi-round watch window where Round 2 win-reveal (`T1` bright checkmark) is followed by Round 3 reveal (`T3` gem)
+        //    before shuffling strictly isolates the LATEST reveal episode (`T3`) instead of picking Round 2's brighter `T1`!
+        let dupJSONPlan = try AgentTurnPlan.parse(
+            #"{"steps":[{"action":"click","ref":"15"}],"status":"acting","narration":"打开游戏菜单"}  {"steps":[{"action":"click","ref":"15"}],"status":"acting","narration":"打开游戏菜单"}"#
+        )
+        var multiRoundFrames: [TemporalFrameSample] = []
+        let mrTrayB = 95, mrTrayG = 50, mrTrayR = 115
+        for f in 0..<86 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = UInt8(mrTrayB); buf[p + 1] = UInt8(mrTrayG); buf[p + 2] = UInt8(mrTrayR); p += 4
+            }
+            let xs: [Int]
+            let ys: [Int]
+            if f < 24 {
+                xs = [177, 217, 258]; ys = [127, 127, 127]
+            } else if f < 34 {
+                let t = Double(f - 24) / 10.0
+                let cy = 127 + Int((t * 25.0).rounded())
+                xs = [177, 217, 258]; ys = [cy, cy, cy]
+            } else if f < 66 {
+                let t = Double(f - 34) / 32.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177, 217 + Int((41.0 * s).rounded()), 258 - Int((41.0 * s).rounded())]
+                ys = [152, 152 - Int((16.0 * sin(t * .pi)).rounded()), 152 + Int((16.0 * sin(t * .pi)).rounded())]
+            } else {
+                xs = [177, 258, 217]; ys = [152, 152, 152]
+            }
+            // Frames 0..8: bright Round-2 win checkmark reveal under T1 (left cup, huge 9x9 bright green-white payload)
+            if f <= 8 {
+                for dy in -6...6 {
+                    for dx in -6...6 {
+                        let off = ((152 + dy) * simW + (177 + dx)) * 4
+                        buf[off] = 240; buf[off + 1] = 250; buf[off + 2] = 60
+                    }
+                }
+            }
+            // Frames 14..26: Round-3 real smaller blue-teal gem reveal under T3 (right cup) right before lowering & shuffling
+            if f >= 14 && f <= 26 {
+                for dy in -4...4 {
+                    for dx in -4...4 {
+                        let off = ((152 + dy) * simW + (258 + dx)) * 4
+                        buf[off] = 230; buf[off + 1] = 210; buf[off + 2] = 40
+                    }
+                }
+            }
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let py = cy + dy, px = cx + dx
+                        guard py >= 0, py < simH, px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                    }
+                }
+            }
+            multiRoundFrames.append(TemporalFrameSample(seq: UInt64(7000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let mrAnalysis = TemporalObjectTracker.analyze(
+            frames: multiRoundFrames,
+            roi: NormalizedRect(x: 290, y: 380, width: 420, height: 330),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let mrWinner = mrAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        check(
+            "[FROZEN-P] Duplicate JSON extraction recovers Turn #366 and multi-round latest-reveal isolation picks Round-3 T3 over brighter Round-2 win checkmark T1",
+            dupJSONPlan.steps.count == 1
+                && dupJSONPlan.status == .acting
+                && mrAnalysis.hasHighConfidenceRevealWinner
+                && mrWinner?.id == "T3"
+                && mrWinner.map { abs($0.finalCenter.x - 484) <= 22 } == true
+        )
+
+        // [FROZEN-Q] Overflow-safety guarantee in `TemporalObjectTracker.stepTracks`:
+        // Low-contrast moving objects (`L1 ≈ 68`, i.e. above blob threshold 54 yet strictly below core threshold 88)
+        // previously triggered `Int.max + 5` Swift arithmetic overflow SIGTRAP crashes (DiagnosticReports 154929/163603/163654).
+        var lowContrastFrames: [TemporalFrameSample] = []
+        for f in 0..<30 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = 100; buf[p + 1] = 100; buf[p + 2] = 100; p += 4
+            }
+            let shift = f < 15 ? f * 2 : 30
+            for cx in [160 + shift, 230 - shift, 300] {
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let py = 126 + dy, px = cx + dx
+                        guard py >= 0, py < simH, px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        // Exact L1 diff = 69 (23*3): passes `detectForegroundBlobs` (>=54) while having ZERO pixels >= `coreThresh` (88)!
+                        buf[off] = 123; buf[off + 1] = 123; buf[off + 2] = 123
+                    }
+                }
+            }
+            lowContrastFrames.append(TemporalFrameSample(seq: UInt64(8000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let lcAnalysis = TemporalObjectTracker.analyze(frames: lowContrastFrames, roi: nil, explicitAnchors: [], settledCleanly: true)
+        check(
+            "[FROZEN-Q] Low-contrast blobs below coreThresh (0 pixels >= 88) never crash stepTracks with Int.max arithmetic overflow",
+            lcAnalysis.totalFrames == 30 && lcAnalysis.motionDetected
+        )
+
+        // [FROZEN-R] Live 164042/164059 regression:
+        // Sustained 16-frame reveal under T1 followed by a 2-frame shuffle-onset glitch in T3 right before shuffling
+        // MUST keep T1 as the locked winner (never let a 1–3 frame onset artifact hijack a sustained reveal!).
+        var glitchTailFrames: [TemporalFrameSample] = []
+        for f in 0..<80 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = 95; buf[p + 1] = 50; buf[p + 2] = 115; p += 4
+            }
+            let xs: [Int]
+            let ys: [Int]
+            if f < 22 {
+                xs = [177, 217, 258]; ys = [127, 127, 127]
+            } else if f < 30 {
+                let t = Double(f - 22) / 8.0
+                let cy = 127 + Int((t * 25.0).rounded())
+                xs = [177, 217, 258]; ys = [cy, cy, cy]
+            } else if f < 62 {
+                let t = Double(f - 30) / 32.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177 + Int((81.0 * s).rounded()), 217, 258 - Int((81.0 * s).rounded())]
+                ys = [152 - Int((18.0 * sin(t * .pi)).rounded()), 152, 152 + Int((18.0 * sin(t * .pi)).rounded())]
+            } else {
+                xs = [258, 217, 177]; ys = [152, 152, 152]
+            }
+            // Frames 0..17: real sustained gem under T1 (left cup)
+            if f <= 17 {
+                for dy in -5...5 {
+                    for dx in -5...5 {
+                        let off = ((152 + dy) * simW + (177 + dx)) * 4
+                        buf[off] = 225; buf[off + 1] = 215; buf[off + 2] = 45
+                    }
+                }
+            }
+            // Frames 29..30: 2-frame onset glitch inside T3 column (right cup) right as shuffle starts
+            if f == 29 || f == 30 {
+                for dy in -4...4 {
+                    for dx in -4...4 {
+                        let off = ((152 + dy) * simW + (258 + dx)) * 4
+                        buf[off] = 235; buf[off + 1] = 220; buf[off + 2] = 40
+                    }
+                }
+            }
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let py = cy + dy, px = cx + dx
+                        guard py >= 0, py < simH, px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                    }
+                }
+            }
+            glitchTailFrames.append(TemporalFrameSample(seq: UInt64(9000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let gtAnalysis = TemporalObjectTracker.analyze(
+            frames: glitchTailFrames,
+            roi: NormalizedRect(x: 290, y: 380, width: 420, height: 330),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let gtWinner = gtAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        check(
+            "[FROZEN-R] Sustained T1 reveal rejects 2-frame shuffle-onset glitch in T3 and stops reveal scan on 3.5px horizontal onset",
+            gtAnalysis.hasHighConfidenceRevealWinner
+                && gtWinner?.id == "T1"
+                && gtWinner.map { abs($0.finalCenter.x - 576) <= 22 } == true
+        )
+
+        // [FROZEN-S] Live 164505 Cleverini multi-stripe lowering-cup regression:
+        // Orange cups with thin 1px bright-white & bright-gold horizontal stripes (which previously fell between coarse `step=3`
+        // template grid samples!) lower slowly over 10 frames after a T1 blue-gem reveal; dense 1×1 union container palette must
+        // keep empty lowering cups at `~0` false payload and lock T1 100% cleanly!
+        var stripedCupFrames: [TemporalFrameSample] = []
+        for f in 0..<86 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = 95; buf[p + 1] = 50; buf[p + 2] = 115; p += 4
+            }
+            let xs: [Int]
+            let ys: [Int]
+            if f < 16 {
+                xs = [177, 218, 259]; ys = [127, 127, 127]
+            } else if f < 28 {
+                // Slow 12-frame lowering + 2px bounce settle on T2 (exact 164505 f=16..27 pattern!)
+                let t = Double(f - 16) / 11.0
+                let baseY = 127 + Int((t * 25.0).rounded())
+                let bounceT2 = (f >= 22 && f <= 27) ? -2 : 0
+                xs = [177, 218, 259]
+                ys = [baseY, baseY + bounceT2, baseY]
+            } else if f < 64 {
+                let t = Double(f - 28) / 36.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177 + Int((82.0 * s).rounded()), 218, 259 - Int((82.0 * s).rounded())]
+                ys = [152 - Int((18.0 * sin(t * .pi)).rounded()), 152, 152 + Int((18.0 * sin(t * .pi)).rounded())]
+            } else {
+                xs = [259, 218, 177]; ys = [152, 152, 152]
+            }
+            if f < 19 {
+                for dy in -5...5 {
+                    for dx in -5...5 {
+                        let off = ((152 + dy) * simW + (177 + dx)) * 4
+                        buf[off] = 225; buf[off + 1] = 205; buf[off + 2] = 50
+                    }
+                }
+            }
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    let py = cy + dy
+                    guard py >= 0, py < simH else { continue }
+                    for dx in -9...9 {
+                        let px = cx + dx
+                        guard px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        if dy == 4 {
+                            // Thin 1px pure white horizontal stripe (skipped by coarse step=3!)
+                            buf[off] = 250; buf[off + 1] = 250; buf[off + 2] = 250
+                        } else if dy == 9 {
+                            // Thin 1px bright gold bottom rim
+                            buf[off] = 60; buf[off + 1] = 215; buf[off + 2] = 250
+                        } else {
+                            buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                        }
+                    }
+                }
+            }
+            stripedCupFrames.append(TemporalFrameSample(seq: UInt64(9500 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let scAnalysis = TemporalObjectTracker.analyze(
+            frames: stripedCupFrames,
+            roi: NormalizedRect(x: 290, y: 380, width: 420, height: 330),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let scWinner = scAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        let scEmptyMax = scAnalysis.revealScores.dropFirst().max() ?? 9999.0
+        check(
+            "[FROZEN-S] Dense 1x1 union container palette eliminates 1px white/gold cup-stripe false payload during lowering (164505 regression) and locks T1 -> right cup",
+            scAnalysis.hasHighConfidenceRevealWinner
+                && scWinner?.id == "T1"
+                && scWinner.map { abs($0.finalCenter.x - 578) <= 22 } == true
+                && scEmptyMax < 100.0
+                && scAnalysis.tracks.allSatisfy(\.cycleConsistent)
+        )
+
+        // [FROZEN-T] Live 164943 vertical-descent start + static same-hue border artifact pruning regression:
+        // Episode starts right as hovering cups begin pure vertical descent over an exposed T1 gem (`f=0..11` vertical lowering,
+        // `firstHorizShuffleIdx >= 12`), WITH a static similar-hue non-cup wood/icon patch sitting on the bottom tray rim!
+        // Tracker MUST NOT misclassify pure vertical descent as `startedMidShuffle`, MUST prune the static border artifact
+        // via structural `templateSAD` (keeping exactly 3 cup tracks), and MUST lock `T1★` to its final destination!
+        var vertStartFrames: [TemporalFrameSample] = []
+        for f in 0..<72 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count {
+                buf[p] = 95; buf[p + 1] = 50; buf[p + 2] = 115; p += 4
+            }
+            let xs: [Int]
+            let ys: [Int]
+            if f < 14 {
+                // Immediate vertical descent from frame 0 (no horizontal motion yet!)
+                let t = Double(f) / 13.0
+                let cy = 127 + Int((t * 25.0).rounded())
+                xs = [177, 218, 259]; ys = [cy, cy, cy]
+            } else if f < 50 {
+                let t = Double(f - 14) / 36.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177 + Int((82.0 * s).rounded()), 218, 259 - Int((82.0 * s).rounded())]
+                ys = [152 - Int((22.0 * sin(t * .pi)).rounded()), 152, 152 + Int((22.0 * sin(t * .pi)).rounded())]
+            } else {
+                xs = [259, 218, 177]; ys = [152, 152, 152]
+            }
+            // Exposed blue gem under T1 during vertical descent frames 0..8
+            if f <= 8 {
+                for dy in -5...5 {
+                    for dx in -5...5 {
+                        let off = ((152 + dy) * simW + (177 + dx)) * 4
+                        buf[off] = 225; buf[off + 1] = 205; buf[off + 2] = 50
+                    }
+                }
+            }
+            // Draw 3 orange striped cups
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let py = cy + dy, px = cx + dx
+                        guard py >= 0, py < simH, px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        if dy == 4 {
+                            buf[off] = 250; buf[off + 1] = 250; buf[off + 2] = 250
+                        } else {
+                            buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                        }
+                    }
+                }
+            }
+            // Static similar-mean-hue wooden rim emblem at `(221, 196)` (`494, 778` norm, on the bottom tray border inside ROI)
+            // that only changes briefly on f==40 (so bgBGR doesn't absorb it) yet has a hollow shape unlike the cups (`templateSAD > 95`)!
+            if f != 40 {
+                for dy in -7...7 {
+                    for dx in -8...8 where abs(dx) >= 5 || abs(dy) >= 5 {
+                        let py = 196 + dy, px = 221 + dx
+                        guard py >= 0, py < simH, px >= 0, px < simW else { continue }
+                        let off = (py * simW + px) * 4
+                        buf[off] = 50; buf[off + 1] = 135; buf[off + 2] = 225
+                    }
+                }
+            }
+            vertStartFrames.append(TemporalFrameSample(seq: UInt64(9800 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let vsAnalysis = TemporalObjectTracker.analyze(
+            frames: vertStartFrames,
+            roi: NormalizedRect(x: 260, y: 360, width: 480, height: 460),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let vsWinner = vsAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        check(
+            "[FROZEN-T] Vertical-descent start preserves exposed T1 gem (not mid-horizontal-shuffle) and structural templateSAD prunes static same-hue rim artifact (3 clean tracks)",
+            vsAnalysis.tracks.count == 3
+                && vsAnalysis.hasHighConfidenceRevealWinner
+                && vsWinner?.id == "T1"
+                && vsWinner.map { abs($0.finalCenter.x - 578) <= 22 } == true
+                && vsAnalysis.tracks.allSatisfy(\.cycleConsistent)
+        )
+
+        // [FROZEN-U] Systemic 4-Layer Architecture Regression:
+        // 1. Optical-flow normal-energy phase separation (`isLateralMotion`):
+        //    pure vertical striped-cup lift MUST NOT trigger retrospective fast-return (`164936`),
+        //    horizontal arc swap MUST register `isLateralMotion == true`, and `exitOnLateSceneCut` bails out immediately on modal/Game Over (`170546`).
+        // 2. Multi-round continuous buffer isolation: Round-1 shuffle + checkmark lift -> Round-2 blue gem (`T1`) -> Round-2 shuffle
+        //    MUST isolate Round-2 cleanly and lock `T1★` to its Round-2 final position (`hasSustainedLateralMotion == true`).
+        // 3. Hard Epistemic Safety Gate (`TemporalEpistemicGate`): blocks blind clicks onto tracked cups when unverified (`Turn #11`),
+        //    never blocks unrelated buttons or `observe`/`wait`, and arms zero-latency post-click watch on high-confidence `.acting` clicks.
+        // 4. Smart `effectiveEffortForTurn`: keeps fast structured continuations at `.none` while preserving `[FROZEN-O]` default `.low`.
+        var vertLiftSamples: [TemporalFrameSample] = []
+        var vertMotionStream: [TemporalMotionGate.MotionSample] = []
+        let uROI = NormalizedRect(x: 260, y: 360, width: 480, height: 460)
+        for f in 0..<36 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count { buf[p] = 95; buf[p + 1] = 50; buf[p + 2] = 115; p += 4 }
+            let cy = 152 - Int((sin(Double(f) / 35.0 * .pi) * 28.0).rounded())
+            for cx in [177, 218, 259] {
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let off = ((cy + dy) * simW + (cx + dx)) * 4
+                        if dy == 4 || dy == -2 {
+                            buf[off] = 250; buf[off + 1] = 250; buf[off + 2] = 250
+                        } else {
+                            buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                        }
+                    }
+                }
+            }
+            let sample = TemporalFrameSample(seq: UInt64(9900 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!
+            vertLiftSamples.append(sample)
+            if f >= 2 {
+                vertMotionStream.append(TemporalMotionGate.measureMotion(previous: vertLiftSamples[f - 2], current: sample, roi: uROI))
+            }
+        }
+        let vertLateralCount = vertMotionStream.filter { $0.isLateralMotion() }.count
+        let vertFastReturn = TemporalMotionGate.evaluateMetricsStream(
+            samples: vertMotionStream + [TemporalMotionGate.MotionSample(elapsedMs: 2600, motionRatio: 0.0, lateralEnergy: 1, verticalEnergy: 1)],
+            observeStartMs: 2400,
+            minObserveMs: 4200,
+            settleMs: 1050,
+            maxWaitMs: 18_000,
+            allowRetrospectiveFastReturn: true
+        )
+        let cutDecision = TemporalMotionGate.evaluateMetricsStream(
+            samples: [
+                TemporalMotionGate.MotionSample(elapsedMs: 100, motionRatio: 0.0, lateralEnergy: 1, verticalEnergy: 1),
+                TemporalMotionGate.MotionSample(elapsedMs: 700, motionRatio: 0.85, changedPixels: 50_000, motionBoxWidth: 400, motionBoxHeight: 200, lateralEnergy: 100, verticalEnergy: 100),
+                TemporalMotionGate.MotionSample(elapsedMs: 1000, motionRatio: 0.0, lateralEnergy: 1, verticalEnergy: 1),
+            ],
+            observeStartMs: 0,
+            minObserveMs: 3600,
+            settleMs: 1050,
+            maxWaitMs: 18_000,
+            allowRetrospectiveFastReturn: false,
+            exitOnLateSceneCut: true
+        )
+
+        // Multi-round continuous buffer: Round 1 (f=0..49, shuffle + calm f=50..91 with T3 checkmark), then Round 2 (f=92..159, T1 gem + shuffle)
+        var twoRoundFrames: [TemporalFrameSample] = []
+        for f in 0..<168 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count { buf[p] = 95; buf[p + 1] = 50; buf[p + 2] = 115; p += 4 }
+            let xs: [Int]
+            let ys: [Int]
+            if f < 34 {
+                // Round 1 lateral shuffle (T1 <-> T2)
+                let t = Double(f) / 33.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177 + Int((41.0 * s).rounded()), 218 - Int((41.0 * s).rounded()), 259]
+                ys = [152 - Int((20.0 * sin(t * .pi)).rounded()), 152 + Int((20.0 * sin(t * .pi)).rounded()), 152]
+            } else if f < 78 {
+                // Round 1 settled + calm gap >= 1.2s (f=34..77, 44 frames) with T3 answer-check highlight
+                xs = [177, 218, 259]; ys = [152, 152, 152]
+                if f >= 44 && f <= 60 {
+                    for dy in -5...5 {
+                        for dx in -5...5 {
+                            let off = ((152 + dy) * simW + (259 + dx)) * 4
+                            buf[off] = 60; buf[off + 1] = 230; buf[off + 2] = 60
+                        }
+                    }
+                }
+            } else if f < 98 {
+                // Round 2 hover reveal with exposed blue gem under T1
+                xs = [177, 218, 259]; ys = [128, 128, 128]
+                for dy in -5...5 {
+                    for dx in -5...5 {
+                        let off = ((152 + dy) * simW + (177 + dx)) * 4
+                        buf[off] = 225; buf[off + 1] = 205; buf[off + 2] = 50
+                    }
+                }
+            } else if f < 108 {
+                let t = Double(f - 98) / 9.0
+                let cy = 128 + Int((t * 24.0).rounded())
+                xs = [177, 218, 259]; ys = [cy, cy, cy]
+            } else if f < 146 {
+                // Round 2 lateral shuffle (T1 <-> T3)
+                let t = Double(f - 108) / 37.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177 + Int((82.0 * s).rounded()), 218, 259 - Int((82.0 * s).rounded())]
+                ys = [152 - Int((22.0 * sin(t * .pi)).rounded()), 152, 152 + Int((22.0 * sin(t * .pi)).rounded())]
+            } else {
+                xs = [259, 218, 177]; ys = [152, 152, 152]
+            }
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let off = ((cy + dy) * simW + (cx + dx)) * 4
+                        if dy == 4 {
+                            buf[off] = 250; buf[off + 1] = 250; buf[off + 2] = 250
+                        } else {
+                            buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                        }
+                    }
+                }
+            }
+            twoRoundFrames.append(TemporalFrameSample(seq: UInt64(10_000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let twoRoundAnalysis = TemporalObjectTracker.analyze(frames: twoRoundFrames, roi: uROI, explicitAnchors: [], settledCleanly: true)
+        let r2Winner = twoRoundAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        let r2LatCount = (110..<145).filter {
+            TemporalMotionGate.measureMotion(previous: twoRoundFrames[$0 - 2], current: twoRoundFrames[$0], roi: uROI).isLateralMotion()
+        }.count
+
+        let unverifiedAnalysis = TemporalObservationAnalysis(
+            roi: uROI,
+            totalFrames: 120,
+            durationMs: 4000,
+            motionDetected: true,
+            settledCleanly: true,
+            peakMotionRatio: 0.14,
+            revealFrameIndex: 0,
+            preShuffleFrameIndex: 0,
+            filmstripFrameIndices: [],
+            tracks: [
+                TrackedObjectTrajectory(id: "T1", initialCenter: NormalizedPoint(x: 396, y: 588), finalCenter: NormalizedPoint(x: 396, y: 588), finalBox: NormalizedRect(x: 375, y: 550, width: 42, height: 76), waypoints: [], swapCount: 2, hadPreMotionRevealActivity: false, revealScore: 0, cycleConsistent: true, confidence: 0.97),
+                TrackedObjectTrajectory(id: "T2", initialCenter: NormalizedPoint(x: 488, y: 588), finalCenter: NormalizedPoint(x: 488, y: 588), finalBox: NormalizedRect(x: 467, y: 550, width: 42, height: 76), waypoints: [], swapCount: 2, hadPreMotionRevealActivity: false, revealScore: 0, cycleConsistent: true, confidence: 0.97),
+                TrackedObjectTrajectory(id: "T3", initialCenter: NormalizedPoint(x: 579, y: 588), finalCenter: NormalizedPoint(x: 579, y: 588), finalBox: NormalizedRect(x: 558, y: 550, width: 42, height: 76), waypoints: [], swapCount: 2, hadPreMotionRevealActivity: false, revealScore: 0, cycleConsistent: true, confidence: 0.97),
+            ],
+            revealScores: [0, 0, 0],
+            hasHighConfidenceRevealWinner: false,
+            hasSustainedLateralMotion: true,
+            startedMidShuffle: true,
+            promptReport: ""
+        )
+        let uUI = UIContextSnapshot(
+            observationID: 100,
+            frontmostApp: "Google Chrome",
+            bundleID: "com.google.Chrome",
+            pid: 1234,
+            windowTitle: "Shell Game",
+            windowBox: NormalizedRect(x: 150, y: 60, width: 700, height: 800),
+            elements: [
+                UIElementSnapshot(ref: "14", role: "button", label: "Back to games", box: NormalizedRect(x: 200, y: 170, width: 72, height: 30)),
+                UIElementSnapshot(ref: "16", role: "checkbox", label: "Cup 2", box: NormalizedRect(x: 467, y: 550, width: 42, height: 76)),
+                UIElementSnapshot(ref: "18", role: "checkbox", label: "Cup 3", box: NormalizedRect(x: 558, y: 550, width: 42, height: 76)),
+            ]
+        )
+        let unverifiedSnap = TemporalEpistemicGate.TrackSnapshot(analysis: unverifiedAnalysis)
+        let highConfSnap = TemporalEpistemicGate.TrackSnapshot(analysis: twoRoundAnalysis)
+        let blocksCupRef = TemporalEpistemicGate.shouldBlockBlindClick(steps: [.click(ref: "16", x: nil, y: nil, button: .left, count: 1, modifiers: [])], snapshot: unverifiedSnap, uiContext: uUI)
+        let blocksCupXY = TemporalEpistemicGate.shouldBlockBlindClick(steps: [.click(ref: nil, x: 488, y: 588, button: .left, count: 1, modifiers: [])], snapshot: unverifiedSnap, uiContext: uUI)
+        let allowsBackBtn = !TemporalEpistemicGate.shouldBlockBlindClick(steps: [.click(ref: "14", x: nil, y: nil, button: .left, count: 1, modifiers: [])], snapshot: unverifiedSnap, uiContext: uUI)
+        let allowsObserve = !TemporalEpistemicGate.shouldBlockBlindClick(steps: [.observe(roi: uROI, anchors: [], minObserveMs: 4200, settleMs: 1050, maxWaitMs: 18_000)], snapshot: unverifiedSnap, uiContext: uUI)
+        let autoRearmOnContinuous = TemporalEpistemicGate.shouldAutoRearmAfterClick(steps: [.click(ref: "18", x: nil, y: nil, button: .left, count: 1, modifiers: [])], status: .acting, continuousWatchRequested: true, snapshot: highConfSnap, uiContext: uUI) != nil
+        let noRearmOnSingleRound = TemporalEpistemicGate.shouldAutoRearmAfterClick(steps: [.click(ref: "18", x: nil, y: nil, button: .left, count: 1, modifiers: [])], status: .acting, continuousWatchRequested: false, snapshot: highConfSnap, uiContext: uUI) == nil
+        let noRearmOnCompleted = TemporalEpistemicGate.shouldAutoRearmAfterClick(steps: [.click(ref: "18", x: nil, y: nil, button: .left, count: 1, modifiers: [])], status: .completed, continuousWatchRequested: true, snapshot: highConfSnap, uiContext: uUI) == nil
+        let fastEffortOK = PlannerRequest.effectiveEffortForTurn(configured: .none, historyTurnCount: 4, isFastStructuredContinuation: true) == .none
+            && PlannerRequest.effectiveEffortForTurn(configured: .none, historyTurnCount: 4, isFastStructuredContinuation: false) == .low
+
+        check(
+            "[FROZEN-U] Optical-flow lateral phase separation rejects vertical-only fast-return, exits on late scene cut, isolates Round-2 reveal in continuous buffer, gates unverified blind clicks, auto-rearms only when continuous watch is requested (single-round stops after 1 win/loss), and keeps fast continuation effort=.none",
+            vertLateralCount < 6
+                && !vertFastReturn.shouldFinish
+                && cutDecision.shouldFinish
+                && cutDecision.exitBySceneCut
+                && r2LatCount >= 18
+                && twoRoundAnalysis.hasSustainedLateralMotion
+                && twoRoundAnalysis.tracks.count == 3
+                && twoRoundAnalysis.hasHighConfidenceRevealWinner
+                && r2Winner?.id == "T1"
+                && r2Winner.map { abs($0.finalCenter.x - 578) <= 22 } == true
+                && twoRoundAnalysis.tracks.allSatisfy(\.cycleConsistent)
+                && blocksCupRef
+                && blocksCupXY
+                && allowsBackBtn
+                && allowsObserve
+                && autoRearmOnContinuous
+                && noRearmOnSingleRound
+                && noRearmOnCompleted
+                && fastEffortOK
+        )
+
+        // [FROZEN-V] Live 172522 / 172401 gem-shifted pre-shuffle seed + matching-color teal header decoy regression:
+        // Hovering striped cups (`y=127`) sit above a bright cyan gem (`y=152`) under T1 (`x=177`) with a matching-color teal pill header (`y=82` = `325` norm)!
+        // `forwardTracks` MUST snap onto the clean `settledFrame` cup template via `±18px` local refinement (NEVER extract a poisoned half-gem template
+        // that jumps onto the teal header), keep every waypoint strictly inside the tray (`y >= 100 && y <= 190`), and achieve 100% cycle consistency!
+        var decoyFrames: [TemporalFrameSample] = []
+        for f in 0..<112 {
+            var buf = [UInt8](repeating: 255, count: simW * simH * 4)
+            var p = 0
+            while p < buf.count { buf[p] = 95; buf[p + 1] = 50; buf[p + 2] = 115; p += 4 }
+            // Matching cyan-teal header pill right above T1 column at `y = 82` (`325` norm) + bottom orange-teal border!
+            for py in 76...89 {
+                for px in 160...210 {
+                    let off = (py * simW + px) * 4
+                    buf[off] = 205; buf[off + 1] = 185; buf[off + 2] = 75
+                }
+            }
+            for py in 204...214 {
+                for px in 140...290 {
+                    let off = (py * simW + px) * 4
+                    buf[off] = 60; buf[off + 1] = 130; buf[off + 2] = 215
+                }
+            }
+            let xs: [Int]
+            let ys: [Int]
+            if f < 30 {
+                xs = [177, 218, 259]; ys = [127, 127, 127]
+            } else if f < 40 {
+                let t = Double(f - 30) / 9.0
+                let cy = 127 + Int((t * 25.0).rounded())
+                xs = [177, 218, 259]; ys = [cy, cy, cy]
+            } else if f < 78 {
+                let t = Double(f - 40) / 37.0
+                let s = t * t * (3.0 - 2.0 * t)
+                xs = [177 + Int((41.0 * s).rounded()), 218 - Int((41.0 * s).rounded()), 259]
+                ys = [152 - Int((22.0 * sin(t * .pi)).rounded()), 152 + Int((22.0 * sin(t * .pi)).rounded()), 152]
+            } else {
+                xs = [218, 177, 259]; ys = [152, 152, 152]
+            }
+            // Exposed cyan gem touching directly below T1 during hover (`f=0..33`) to pull `preBlob` centroid downward!
+            if f <= 33 {
+                for dy in -12...4 {
+                    for dx in -6...6 {
+                        let off = ((152 + dy) * simW + (177 + dx)) * 4
+                        buf[off] = 225; buf[off + 1] = 205; buf[off + 2] = 50
+                    }
+                }
+            }
+            for i in 0..<3 {
+                let cx = xs[i], cy = ys[i]
+                for dy in -10...10 {
+                    for dx in -9...9 {
+                        let off = ((cy + dy) * simW + (cx + dx)) * 4
+                        if dy == 4 {
+                            buf[off] = 250; buf[off + 1] = 250; buf[off + 2] = 250
+                        } else {
+                            buf[off] = 45; buf[off + 1] = 130; buf[off + 2] = 240
+                        }
+                    }
+                }
+            }
+            decoyFrames.append(TemporalFrameSample(seq: UInt64(11_000 + f), elapsedMs: f * 33, width: simW, height: simH, bgra: buf, signature: dummySig)!)
+        }
+        let decoyAnalysis = TemporalObjectTracker.analyze(
+            frames: decoyFrames,
+            roi: NormalizedRect(x: 240, y: 260, width: 520, height: 600),
+            explicitAnchors: [],
+            settledCleanly: true
+        )
+        let decoyWin = decoyAnalysis.tracks.first(where: \.hadPreMotionRevealActivity)
+        let noHeaderSpike = decoyAnalysis.tracks.allSatisfy { tr in
+            tr.waypoints.allSatisfy { $0.y >= 400 && $0.y <= 760 }
+        }
+        check(
+            "[FROZEN-V] Clean resting template refinement prevents cyan-gem-poisoned forward track from jumping to matching teal header (172522/172401 regression) and keeps 100% cycle consistency",
+            decoyAnalysis.tracks.count == 3
+                && decoyAnalysis.hasHighConfidenceRevealWinner
+                && decoyWin?.id == "T1"
+                && decoyWin.map { abs($0.finalCenter.x - 488) <= 22 } == true
+                && decoyAnalysis.tracks.allSatisfy(\.cycleConsistent)
+                && noHeaderSpike
+        )
+
+        // [FROZEN-W] Live 173359 Round-2 stale-ID hijack regression:
+        // When Round 2 locks `T1★ -> #18` (right cup `(488,588)` in `decoyAnalysis`) on an automated watch turn,
+        // `TemporalEpistemicGate.shouldBlockBlindClick(..., isAutomatedWatchTurn: true)` MUST block clicking a non-`★` tracked cup
+        // (e.g. stale Round-1 `T3 -> #16`!), while allowing the true `★` locked winner (`#18`)!
+        let wUI = UIContextSnapshot(
+            observationID: 200,
+            frontmostApp: "Google Chrome",
+            bundleID: "com.google.Chrome",
+            pid: 1234,
+            windowTitle: "Shell Game",
+            windowBox: NormalizedRect(x: 150, y: 60, width: 700, height: 800),
+            elements: [
+                UIElementSnapshot(ref: "16", role: "checkbox", label: "Cup 1", box: NormalizedRect(x: 375, y: 550, width: 42, height: 76)),
+                UIElementSnapshot(ref: "18", role: "checkbox", label: "Cup 2", box: NormalizedRect(x: 467, y: 550, width: 42, height: 76)),
+                UIElementSnapshot(ref: "17", role: "checkbox", label: "Cup 3", box: NormalizedRect(x: 558, y: 550, width: 42, height: 76)),
+            ]
+        )
+        let wSnap = TemporalEpistemicGate.TrackSnapshot(analysis: decoyAnalysis)
+        let blocksStaleNonWinner = TemporalEpistemicGate.shouldBlockBlindClick(
+            steps: [.click(ref: "16", x: nil, y: nil, button: .left, count: 1, modifiers: [])],
+            snapshot: wSnap,
+            uiContext: wUI,
+            isAutomatedWatchTurn: true
+        )
+        let allowsTrueWinner = !TemporalEpistemicGate.shouldBlockBlindClick(
+            steps: [.click(ref: "18", x: nil, y: nil, button: .left, count: 1, modifiers: [])],
+            snapshot: wSnap,
+            uiContext: wUI,
+            isAutomatedWatchTurn: true
+        )
+        let userTurnUnrestricted = !TemporalEpistemicGate.shouldBlockBlindClick(
+            steps: [.click(ref: "16", x: nil, y: nil, button: .left, count: 1, modifiers: [])],
+            snapshot: wSnap,
+            uiContext: wUI,
+            isAutomatedWatchTurn: false
+        )
+        check(
+            "[FROZEN-W] Automated watch turn blocks clicks onto non-★ tracked containers (prevents stale Round-1 T3★ hijacking Round-2 T1★ in 173359) while allowing true ★ winner and user-directed clicks",
+            blocksStaleNonWinner && allowsTrueWinner && userTurnUnrestricted
+        )
+
+        // [FROZEN-X] Live 174228/174243 continuous-play false LOOP_GUARD regression:
+        // When a `[click #20, observe]` batch witnesses a full dynamic cycle whose settled endpoints return to identical slot coords,
+        // `resetLoopHistoryForNewObservedCycle()` MUST clear dead-action & repeat history so consecutive winning clicks on `#20` never trip `LOOP_GUARD`!
+        var smLoop = TurnStateMachine()
+        let xGoal = smLoop.commitGoal("一直帮我玩下去吧", isSpoken: true)
+        _ = xGoal
+        let xClick: [AgentStep] = [.click(ref: "20", x: nil, y: nil, button: .left, count: 1, modifiers: [])]
+        let xSig = ["click:checkbox:cup 1"]
+        _ = smLoop.recordExecutedBatch(steps: xClick, semanticSignatures: xSig, hadMaterialVisualChange: false, deadSummaries: ["点击 [checkbox] \"Cup 1\""])
+        let blockedBeforeCycle = smLoop.evaluateLoopGuard(steps: xClick, semanticSignatures: xSig, isRepeatableNavigationOnly: false).shouldTrip
+        smLoop.resetLoopHistoryForNewObservedCycle()
+        let allowedAfterDynamicCycle = !smLoop.evaluateLoopGuard(steps: xClick, semanticSignatures: xSig, isRepeatableNavigationOnly: false).shouldTrip
+            && smLoop.ledger.forbiddenDeadActions.isEmpty
+        check(
+            "[FROZEN-X] Dynamic observed cycle resets dead-action and repeat-loop memory so consecutive rounds landing on the same winning slot (#20 in 174228/174243) never trip LOOP_GUARD",
+            blockedBeforeCycle && allowedAfterDynamicCycle
+        )
+
     print("ALL \(passedCount) ARCHITECTURE CHECKS PASSED")
 }
 

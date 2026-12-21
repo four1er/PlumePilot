@@ -137,13 +137,15 @@ actor WorldStateCache {
         fallbackFrame: LiveScreenFrame?,
         geometry: CaptureGeometry,
         hudNormRect: PlumeCore.NormalizedRect?,
-        lastPointerPoint: NormalizedPoint?
+        lastPointerPoint: NormalizedPoint?,
+        forceFreshPerception: Bool = false
     ) async -> PreparedWorldSnapshot? {
         let epoch = currentMutationEpoch
-        let baseFrame = latestCached?.frame ?? fallbackFrame
+        let baseFrame = forceFreshPerception ? nil : (latestCached?.frame ?? fallbackFrame)
         let freshFrame = stream?.snapshotIfChangedOrStale(cachedFrame: baseFrame) ?? fallbackFrame
 
-        if let cached = latestCached,
+        if !forceFreshPerception,
+            let cached = latestCached,
             cached.mutationEpoch == epoch,
             cached.lastPointerPoint == lastPointerPoint,
             let freshFrame,
@@ -152,7 +154,8 @@ actor WorldStateCache {
             return cached.markingCacheHit()
         }
 
-        if let active = inFlight,
+        if !forceFreshPerception,
+            let active = inFlight,
             active.epoch == epoch,
             active.pointer == lastPointerPoint
         {
@@ -166,7 +169,9 @@ actor WorldStateCache {
         // Zero-Pixel-Change Fast Reticle Re-Stamp (~3.5ms instead of ~165ms cold AX + Vision OCR scan):
         // When a previous action produced ZERO pixel change (`!hasAnyLocalizedFeedback`) and the frontmost Primary-Display app PID
         // is unchanged, the scene graph (`UIContextSnapshot` & `#ref` handles) is causally invariant—only the `⊕` reticle moved!
-        if let retained = lastRetainedScene,
+        // Skipped whenever `forceFreshPerception == true` (e.g. post-`wait` SPA hydration or timeout re-check).
+        if !forceFreshPerception,
+            let retained = lastRetainedScene,
             !targetFrame.signature.diff(from: retained.frame.signature).hasAnyLocalizedFeedback,
             let retainedCtx = retained.uiContext,
             axInspector.resolveTargetApp(geometry: geometry)?.processIdentifier == retainedCtx.pid
@@ -235,11 +240,11 @@ actor WorldStateCache {
             }
 
             let speculativeVision: Task<(items: [VisionPerception.DetectedItem], durationMs: Double), Never>? =
-                (hintCoverage != .rich)
+                (forceFreshPerception || hintCoverage != .rich)
                 ? Task.detached(priority: .userInitiated) {
                     VisionPerception.detect(
                         cgImage: targetFrame.cgImage,
-                        hintWindowBox: hintWindowBox,
+                        hintWindowBox: forceFreshPerception ? nil : hintWindowBox,
                         excludedHUDRect: hudNormRect
                     )
                 }
@@ -254,10 +259,10 @@ actor WorldStateCache {
             var resolvedContext = timedAX.snapshot
             let measuredCoverage = resolvedContext?.axCoverage ?? .none
 
-            if VisionPerception.shouldAugment(context: resolvedContext) {
+            if forceFreshPerception || VisionPerception.shouldAugment(context: resolvedContext) {
                 if let speculativeVision,
                     SceneGraphGeometry.doesSpeculativeROICoverWindow(
-                        hintROI: hintWindowBox,
+                        hintROI: forceFreshPerception ? nil : hintWindowBox,
                         actualWindowBox: resolvedContext?.windowBox
                     )
                 {

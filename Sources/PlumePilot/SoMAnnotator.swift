@@ -207,6 +207,169 @@ public enum SoMAnnotator {
         )
     }
 
+    /// Option-A compact historical visual anchor (`672×378` JPEG, ~18–26 KB) retained ONLY on turn `N - 1`
+    /// so the VLM directly compares the previous screen state against the live full-res frame with minimal upload cost.
+    public static func renderCompactThumbnailJPEG(
+        cgImage: CGImage,
+        maxWidth: Int = 672,
+        jpegQuality: Double = 0.42
+    ) -> Data? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW >= 32, srcH >= 32 else { return nil }
+        let outW = min(maxWidth, srcW)
+        let outH = max(32, Int((Double(srcH) * Double(outW) / Double(srcW)).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        return encodeJPEG(from: ctx, quality: jpegQuality)
+    }
+
+    /// Skydive-style High-Res ROI Zoom-and-Click crop renderer:
+    /// Crops `cgImage` onto `roi` (`0..1000` global space), scales up cleanly onto an aspect-matched canvas (up to `952×840`),
+    /// and stamps **GLOBAL `0..1000` ruler ticks & subtle grid lines** along its top/left borders so the VLM reads exact
+    /// screen coordinates straight off the magnified image with zero mental coordinate conversion!
+    public static func renderZoomedROIJPEG(
+        cgImage: CGImage,
+        roi rawROI: NormalizedRect,
+        lastPointerPoint: NormalizedPoint? = nil,
+        jpegQuality: Double = 0.68
+    ) -> Data? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW >= 32, srcH >= 32 else { return nil }
+
+        let rx = min(960, max(0, rawROI.x))
+        let ry = min(960, max(0, rawROI.y))
+        let rw = min(1000 - rx, max(40, rawROI.width))
+        let rh = min(1000 - ry, max(40, rawROI.height))
+
+        let cropX = max(0, min(srcW - 16, Int((Double(rx) * Double(srcW) / 1000.0).rounded(.down))))
+        let cropY = max(0, min(srcH - 16, Int((Double(ry) * Double(srcH) / 1000.0).rounded(.down))))
+        let cropW = max(16, min(srcW - cropX, Int((Double(rw) * Double(srcW) / 1000.0).rounded(.up))))
+        let cropH = max(16, min(srcH - cropY, Int((Double(rh) * Double(srcH) / 1000.0).rounded(.up))))
+        guard let cropped = cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
+            return nil
+        }
+
+        let aspect = Double(cropW) / Double(max(1, cropH))
+        let outW: Int
+        let outH: Int
+        if aspect >= 1.0 {
+            outW = 952
+            outH = max(252, min(840, Int(((Double(outW) / aspect) / 28.0).rounded()) * 28))
+        } else {
+            outH = 756
+            outW = max(252, min(952, Int(((Double(outH) * aspect) / 28.0).rounded()) * 28))
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: outW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        let fW = CGFloat(outW)
+        let fH = CGFloat(outH)
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: fW, height: fH))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+
+        let stepX = rw <= 180 ? 25 : (rw <= 420 ? 50 : 100)
+        let stepY = rh <= 180 ? 25 : (rh <= 420 ? 50 : 100)
+        let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 10.5, nil)
+        let labelColor = CGColor(red: 1, green: 1, blue: 1, alpha: 0.98)
+        let pillBg = CGColor(red: 0.06, green: 0.09, blue: 0.14, alpha: 0.80)
+        let gridColor = CGColor(red: 0.16, green: 0.85, blue: 0.74, alpha: 0.36)
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: labelColor,
+        ]
+
+        let firstX = ((rx + stepX - 1) / stepX) * stepX
+        var gx = firstX
+        while gx <= rx + rw {
+            let px = (CGFloat(gx - rx) / CGFloat(max(1, rw))) * fW
+            ctx.setStrokeColor(gridColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: px, y: 0))
+            ctx.addLine(to: CGPoint(x: px, y: fH))
+            ctx.strokePath()
+            if px >= 22 && px <= fW - 22,
+                let attrStr = CFAttributedStringCreate(nil, "\(gx)" as CFString, attrs as CFDictionary)
+            {
+                let line = CTLineCreateWithAttributedString(attrStr)
+                let tb = CTLineGetBoundsWithOptions(line, [])
+                let pw = ceil(tb.width) + 6.0
+                let ph: CGFloat = 13.5
+                let rect = CGRect(x: px - pw * 0.5, y: fH - ph - 3.0, width: pw, height: ph)
+                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil))
+                ctx.setFillColor(pillBg)
+                ctx.fillPath()
+                ctx.textMatrix = .identity
+                ctx.textPosition = CGPoint(x: rect.minX + (pw - tb.width) * 0.5 - tb.minX, y: rect.minY + (ph - tb.height) * 0.5 - tb.minY)
+                CTLineDraw(line, ctx)
+            }
+            gx += stepX
+        }
+
+        let firstY = ((ry + stepY - 1) / stepY) * stepY
+        var gy = firstY
+        while gy <= ry + rh {
+            let py = fH - (CGFloat(gy - ry) / CGFloat(max(1, rh))) * fH
+            ctx.setStrokeColor(gridColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: 0, y: py))
+            ctx.addLine(to: CGPoint(x: fW, y: py))
+            ctx.strokePath()
+            if py >= 16 && py <= fH - 22,
+                let attrStr = CFAttributedStringCreate(nil, "\(gy)" as CFString, attrs as CFDictionary)
+            {
+                let line = CTLineCreateWithAttributedString(attrStr)
+                let tb = CTLineGetBoundsWithOptions(line, [])
+                let pw = ceil(tb.width) + 6.0
+                let ph: CGFloat = 13.5
+                let rect = CGRect(x: 3.0, y: py - ph * 0.5, width: pw, height: ph)
+                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil))
+                ctx.setFillColor(pillBg)
+                ctx.fillPath()
+                ctx.textMatrix = .identity
+                ctx.textPosition = CGPoint(x: rect.minX + (pw - tb.width) * 0.5 - tb.minX, y: rect.minY + (ph - tb.height) * 0.5 - tb.minY)
+                CTLineDraw(line, ctx)
+            }
+            gy += stepY
+        }
+
+        if let lastPt = lastPointerPoint,
+            lastPt.x >= rx && lastPt.x <= rx + rw && lastPt.y >= ry && lastPt.y <= ry + rh
+        {
+            let localPt = NormalizedPoint(
+                x: Int((Double(lastPt.x - rx) * 1000.0 / Double(max(1, rw))).rounded()),
+                y: Int((Double(lastPt.y - ry) * 1000.0 / Double(max(1, rh))).rounded())
+            )
+            drawLastPointerReticle(in: ctx, point: localPt, width: fW, height: fH)
+        }
+
+        return encodeJPEG(from: ctx, quality: jpegQuality)
+    }
+
     private static func drawCalibratedEdgeRulers(in ctx: CGContext, width fW: CGFloat, height fH: CGFloat) {
         guard fW >= 240, fH >= 160 else { return }
         let rulerFont = CTFontCreateWithName("Helvetica-Bold" as CFString, 9.5, nil)

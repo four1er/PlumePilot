@@ -59,6 +59,29 @@ public struct OverlayAnnotation: Codable, Equatable, Sendable {
         self.toY = toY.map { min(Self.maxNormalizedCoordinate, max(0, $0)) }
         self.text = text.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)) }
     }
+
+    /// Unified normalized `0..1000 × 0..1000` bounding-box resolver for `.box` and `.circle` annotations:
+    /// - When `width == nil && height == nil` (point-centered marker `{"kind":"circle","x":cx,"y":cy}`), centers a `defaultPointSize × defaultPointSize`
+    ///   square around `(x, y)` clamped inside `0..1000`.
+    /// - When `width` or `height` is provided (`{"kind":"circle"|"box","x":left,"y":top,"width":w,"height":h}`), treats `(x, y)` uniformly as
+    ///   the top-left `0..1000` bounding-box corner and preserves full rectangular `(width, height)` so `.circle` circumscribes rectangular
+    ///   PDF diagrams, charts, formulas, and UI regions with a fitted ellipse rather than centering on the top-left corner.
+    public func resolvedNormalizedRect(defaultPointSize: Int = 76) -> NormalizedRect {
+        let maxC = Self.maxNormalizedCoordinate
+        if width == nil && height == nil {
+            let side = min(maxC, max(16, defaultPointSize))
+            let x0 = min(maxC - side, max(0, x - side / 2))
+            let y0 = min(maxC - side, max(0, y - side / 2))
+            return NormalizedRect(x: x0, y: y0, width: side, height: side)
+        }
+        let rawW = width ?? height ?? defaultPointSize
+        let rawH = height ?? width ?? defaultPointSize
+        let w = max(8, min(maxC, rawW))
+        let h = max(8, min(maxC, rawH))
+        let clampedX = min(maxC - w, max(0, x))
+        let clampedY = min(maxC - h, max(0, y))
+        return NormalizedRect(x: clampedX, y: clampedY, width: w, height: h)
+    }
 }
 
 /// Universal desktop control primitives. Zero synthetic case-specific hacks.
@@ -73,15 +96,74 @@ public enum AgentStep: Codable, Equatable, Sendable {
     case openApp(name: String)
     case openURL(url: String)
     case wait(milliseconds: Int)
+    case zoom(roi: NormalizedRect)
+    case observe(
+        roi: NormalizedRect?,
+        anchors: [TrackedAnchorSeed],
+        minObserveMs: Int,
+        settleMs: Int,
+        maxWaitMs: Int
+    )
+
+    /// Strict separation between side-effect-free perception/timing tools and OS-mutating actions:
+    /// Read-only tools (`zoom`, `observe`, `wait`) MUST NEVER run pixel-diff dead-action checks,
+    /// receive `[未引起界面响应]` stamps, or enter `forbiddenDeadActions`.
+    public var isReadOnlyObservationTool: Bool {
+        switch self {
+        case .zoom, .observe, .wait:
+            return true
+        case .click, .move, .drag, .scroll, .type, .hotkey, .invokeMenu, .openApp, .openURL:
+            return false
+        }
+    }
+
+    /// Immutable semantic execution receipt resolved at action time against the snapshot that supplied `#ref`.
+    /// Eliminates ephemeral `#ID` renumbering drift (e.g. `#57` shifting across `"Play"` -> `"Wheel of Fortune"` -> `"Round 1"`).
+    public func resolvedSemanticSummary(in context: UIContextSnapshot?) -> String {
+        func describeTarget(ref: String?, x: Int?, y: Int?) -> String {
+            if let ref, let el = context?.element(forRef: ref) {
+                let cleanLabel = el.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shownLabel = cleanLabel.isEmpty ? "" : " \"\(String(cleanLabel.prefix(28)))\""
+                return "[\(el.role)]\(shownLabel) @(\(el.activationPoint.x),\(el.activationPoint.y))"
+            }
+            if let x, let y {
+                return "(\(x), \(y))"
+            }
+            if let ref {
+                return "#\(ref)"
+            }
+            return "当前焦点"
+        }
+
+        switch self {
+        case .click(let ref, let x, let y, let button, let count, let mods):
+            let clickName = button == .right ? "右键点击" : (count >= 2 ? "双击" : "点击")
+            let modPrefix = mods.isEmpty ? "" : mods.map(\.rawValue).joined(separator: "+") + "+"
+            return "\(modPrefix)\(clickName) \(describeTarget(ref: ref, x: x, y: y))"
+        case .move(let ref, let x, let y):
+            return "移动指针至 \(describeTarget(ref: ref, x: x, y: y))"
+        case .scroll(let ref, let x, let y, let dx, let dy):
+            let dominant = max(abs(dy), abs(dx))
+            let dir = abs(dy) >= abs(dx) ? (dy >= 0 ? "向下" : "向上") : (dx >= 0 ? "向右" : "向左")
+            let target = (ref != nil || (x != nil && y != nil)) ? describeTarget(ref: ref, x: x, y: y) : "当前区域"
+            return "\(dir)滚动 \(target) (\(dominant)px)"
+        case .type(let text, let ref, let x, let y, _, let submit):
+            let preview = text.count > 24 ? String(text.prefix(24)) + "…" : text
+            let target = (ref != nil || (x != nil && y != nil)) ? " 到 \(describeTarget(ref: ref, x: x, y: y))" : ""
+            return "输入「\(preview)」\(target)" + (submit ? " 并回车" : "")
+        case .drag, .hotkey, .invokeMenu, .openApp, .openURL, .wait, .zoom, .observe:
+            return summary
+        }
+    }
 
     /// Decision #2 Co-Speech Safety Boundary:
     /// Only reversible, non-mutating navigation/positioning primitives may execute mid-utterance before final endpoint confirmation;
-    /// clicks, text entry, hotkeys, menu commands, and drags ALWAYS wait behind the final Commit Barrier.
+    /// clicks, text entry, hotkeys, menu commands, drags, and multi-second observation windows ALWAYS wait behind the final Commit Barrier.
     public var isSafeCoSpeechPrefixStep: Bool {
         switch self {
         case .openApp, .openURL, .scroll, .move:
             return true
-        case .click, .drag, .type, .hotkey, .invokeMenu, .wait:
+        case .click, .drag, .type, .hotkey, .invokeMenu, .wait, .zoom, .observe:
             return false
         }
     }
@@ -141,6 +223,15 @@ public enum AgentStep: Codable, Equatable, Sendable {
 
         case .wait:
             return "wait"
+
+        case .zoom(let r):
+            return "zoom:\(r.x / 40):\(r.y / 40):\(r.width / 40):\(r.height / 40)"
+
+        case .observe(let roi, _, _, _, _):
+            if let r = roi {
+                return "observe:\(r.x / 50):\(r.y / 50):\(r.width / 50):\(r.height / 50)"
+            }
+            return "observe:window"
         }
     }
 
@@ -176,6 +267,11 @@ public enum AgentStep: Codable, Equatable, Sendable {
             return "打开链接 \(url.prefix(48))"
         case .wait(let ms):
             return "等待界面响应 (\(ms)ms)"
+        case .zoom(let r):
+            return "局部高清放大定位 (\(r.x),\(r.y) \(r.width)×\(r.height))"
+        case .observe(_, let anchors, _, _, let maxWaitMs):
+            let anchorTag = anchors.isEmpty ? "自动时空追踪" : "追踪 \(anchors.map(\.id).joined(separator: "/"))"
+            return "持续盯屏观测 (\(anchorTag), 最长 \(maxWaitMs / 1000)s)"
         }
     }
 }
@@ -194,17 +290,21 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
     public let status: PlanStatus
     public let annotations: [OverlayAnnotation]
     public let steps: [AgentStep]
+    /// Optional explicit toggle for event-driven background `continuousWatch` auto-tracking.
+    public let watch: Bool?
 
     public init(
         narration: String,
         status: PlanStatus,
         annotations: [OverlayAnnotation] = [],
-        steps: [AgentStep] = []
+        steps: [AgentStep] = [],
+        watch: Bool? = nil
     ) {
         self.narration = String(narration.trimmingCharacters(in: .whitespacesAndNewlines).prefix(800))
         self.status = status
         self.annotations = Array(annotations.prefix(8))
         self.steps = Array(steps.prefix(Self.maxStepsPerTurn))
+        self.watch = watch
     }
 
     public static func stripCodeFences(_ raw: String) -> String {
@@ -221,8 +321,43 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
         return trimmed
     }
 
+    /// Extracts the first balanced JSON object `{...}` (respecting quoted strings and escapes),
+    /// recovering cleanly when a streaming model repeats the same single-line JSON object twice.
+    public static func extractFirstJSONObject(from text: String) -> String {
+        guard let start = text.firstIndex(of: "{") else { return text }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var idx = start
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(text[start...idx])
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return text
+    }
+
     public static func parse(_ raw: String) throws -> AgentTurnPlan {
-        let cleaned = stripCodeFences(raw)
+        let cleaned = extractFirstJSONObject(from: stripCodeFences(raw))
         guard cleaned.utf8.count <= 32_768 else {
             throw PlumeError("模型返回的响应过大，已拒绝执行。")
         }
@@ -236,6 +371,21 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
             let toX: Int?
             let toY: Int?
             let text: String?
+        }
+
+        struct WireROI: Decodable {
+            let x: Int
+            let y: Int
+            let width: Int
+            let height: Int
+        }
+
+        struct WireAnchor: Decodable {
+            let id: String?
+            let x: Int
+            let y: Int
+            let width: Int?
+            let height: Int?
         }
 
         struct WireStep: Decodable {
@@ -256,6 +406,11 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
             let clearFirst: Bool?
             let submit: Bool?
             let waitMs: Int?
+            let minObserveMs: Int?
+            let settleMs: Int?
+            let maxWaitMs: Int?
+            let roi: WireROI?
+            let anchors: [WireAnchor]?
         }
 
         struct WirePlan: Decodable {
@@ -263,6 +418,7 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
             let status: String
             let annotations: [WireAnnotation]?
             let steps: [WireStep]?
+            let watch: Bool?
         }
 
         guard let data = cleaned.data(using: .utf8),
@@ -430,6 +586,73 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
                 let ms = min(5000, max(150, s.waitMs ?? 800))
                 return .wait(milliseconds: ms)
 
+            case "zoom":
+                let zr: NormalizedRect
+                if let r = s.roi {
+                    guard (0...maxCoord).contains(r.x), (0...maxCoord).contains(r.y),
+                        r.width >= 40, r.height >= 40,
+                        r.x + r.width <= maxCoord + 20, r.y + r.height <= maxCoord + 20
+                    else {
+                        throw PlumeError("zoom 的 roi 归一化区域无效 (需在 0..1000)。")
+                    }
+                    zr = NormalizedRect(
+                        x: r.x,
+                        y: r.y,
+                        width: min(maxCoord - r.x, r.width),
+                        height: min(maxCoord - r.y, r.height)
+                    )
+                } else if let cx = s.x, let cy = s.y, (0...maxCoord).contains(cx), (0...maxCoord).contains(cy) {
+                    let zw = 260
+                    let zh = 200
+                    let zx = min(maxCoord - zw, max(0, cx - zw / 2))
+                    let zy = min(maxCoord - zh, max(0, cy - zh / 2))
+                    zr = NormalizedRect(x: zx, y: zy, width: zw, height: zh)
+                } else {
+                    throw PlumeError("zoom 需要提供 roi 或中心点 (x, y) 归一化坐标。")
+                }
+                return .zoom(roi: zr)
+
+            case "observe", "watch":
+                let parsedROI: NormalizedRect?
+                if let r = s.roi {
+                    guard (0...maxCoord).contains(r.x), (0...maxCoord).contains(r.y),
+                        r.width >= 40, r.height >= 40,
+                        r.x + r.width <= maxCoord + 20, r.y + r.height <= maxCoord + 20
+                    else {
+                        throw PlumeError("observe 的 roi 归一化区域无效 (需在 0..1000)。")
+                    }
+                    parsedROI = NormalizedRect(
+                        x: r.x,
+                        y: r.y,
+                        width: min(maxCoord - r.x, r.width),
+                        height: min(maxCoord - r.y, r.height)
+                    )
+                } else if let fx = s.x, let fy = s.y, let tx = s.toX, let ty = s.toY,
+                    (0...maxCoord).contains(fx), (0...maxCoord).contains(fy),
+                    tx > fx + 40, ty > fy + 40
+                {
+                    parsedROI = NormalizedRect(x: fx, y: fy, width: min(maxCoord - fx, tx - fx), height: min(maxCoord - fy, ty - fy))
+                } else {
+                    parsedROI = nil
+                }
+                let parsedAnchors: [TrackedAnchorSeed] = try (s.anchors ?? []).prefix(6).enumerated().map { idx, a in
+                    guard (0...maxCoord).contains(a.x), (0...maxCoord).contains(a.y) else {
+                        throw PlumeError("observe 的追踪锚点坐标越界 (需在 0..1000)。")
+                    }
+                    let fallbackID = "T\(idx + 1)"
+                    return TrackedAnchorSeed(id: a.id ?? fallbackID, x: a.x, y: a.y, width: a.width, height: a.height)
+                }
+                let minObs = min(18_000, max(300, s.minObserveMs ?? 4_200))
+                let settle = min(4_000, max(250, s.settleMs ?? 1_050))
+                let maxWait = min(25_000, max(minObs + settle, s.maxWaitMs ?? s.waitMs ?? 18_000))
+                return .observe(
+                    roi: parsedROI,
+                    anchors: parsedAnchors,
+                    minObserveMs: minObs,
+                    settleMs: settle,
+                    maxWaitMs: maxWait
+                )
+
             default:
                 throw PlumeError("不支持的动作类型：\(s.action)")
             }
@@ -444,7 +667,8 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
             narration: narration.isEmpty ? "正在执行…" : narration,
             status: status,
             annotations: annotations,
-            steps: steps
+            steps: steps,
+            watch: wire.watch
         )
     }
 
@@ -511,7 +735,7 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["steps", "status", "narration", "annotations"],
+          "required": ["steps", "status", "narration", "annotations", "watch"],
           "properties": {
             "steps": {
               "type": "array",
@@ -520,12 +744,13 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
                 "additionalProperties": false,
                 "required": [
                   "action", "ref", "x", "y", "toX", "toY", "direction", "deltaX", "deltaY",
-                  "button", "count", "modifiers", "text", "key", "clearFirst", "submit", "waitMs"
+                  "button", "count", "modifiers", "text", "key", "clearFirst", "submit", "waitMs",
+                  "minObserveMs", "settleMs", "maxWaitMs", "roi", "anchors"
                 ],
                 "properties": {
                   "action": {
                     "type": "string",
-                    "enum": ["click", "move", "drag", "scroll", "type", "hotkey", "invoke_menu", "open_app", "open_url", "wait"]
+                    "enum": ["click", "move", "drag", "scroll", "type", "hotkey", "invoke_menu", "open_app", "open_url", "wait", "zoom", "observe"]
                   },
                   "ref": { "type": ["string", "null"] },
                   "x": { "type": ["integer", "null"] },
@@ -545,12 +770,42 @@ public struct AgentTurnPlan: Codable, Equatable, Sendable {
                   "key": { "type": ["string", "null"] },
                   "clearFirst": { "type": ["boolean", "null"] },
                   "submit": { "type": ["boolean", "null"] },
-                  "waitMs": { "type": ["integer", "null"] }
+                  "waitMs": { "type": ["integer", "null"] },
+                  "minObserveMs": { "type": ["integer", "null"] },
+                  "settleMs": { "type": ["integer", "null"] },
+                  "maxWaitMs": { "type": ["integer", "null"] },
+                  "roi": {
+                    "type": ["object", "null"],
+                    "additionalProperties": false,
+                    "required": ["x", "y", "width", "height"],
+                    "properties": {
+                      "x": { "type": "integer" },
+                      "y": { "type": "integer" },
+                      "width": { "type": "integer" },
+                      "height": { "type": "integer" }
+                    }
+                  },
+                  "anchors": {
+                    "type": ["array", "null"],
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["id", "x", "y", "width", "height"],
+                      "properties": {
+                        "id": { "type": ["string", "null"] },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "width": { "type": ["integer", "null"] },
+                        "height": { "type": ["integer", "null"] }
+                      }
+                    }
+                  }
                 }
               }
             },
             "status": { "type": "string", "enum": ["acting", "waiting", "completed", "needs_user"] },
             "narration": { "type": "string" },
+            "watch": { "type": ["boolean", "null"] },
             "annotations": {
               "type": "array",
               "items": {
@@ -670,6 +925,14 @@ public enum SafetyPolicy {
         mode: ExecutionMode,
         priorFocusedRef: String? = nil
     ) -> Decision {
+        // Pure passive observation (`observe` / `zoom`) emits zero OS mouse/keyboard input and is always safe across all modes!
+        if case .observe = step {
+            return .allow
+        }
+        if case .zoom = step {
+            return .allow
+        }
+
         if mode == .guideOnly {
             return .deny(reason: "当前为「仅视觉引导」模式，不执行实际键鼠操作。")
         }

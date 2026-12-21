@@ -366,13 +366,29 @@ actor ModelRouter: PlannerService {
             "text": query.turnPrompt + "\n\n" + PromptBuilder.compactJSONContract,
         ])
 
+        var messages: [[String: Any]] = []
+        for turn in query.historyTurns {
+            var parts: [[String: Any]] = [["type": "text", "text": turn.userText]]
+            if let histImg = turn.imageJPEG {
+                parts.append([
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": histImg.base64EncodedString(),
+                    ],
+                ])
+            }
+            messages.append(["role": "user", "content": parts])
+            messages.append(["role": "assistant", "content": turn.assistantJSON])
+        }
+        messages.append(["role": "user", "content": blocks])
+
         let body: [String: Any] = [
             "model": query.model,
             "max_tokens": 1024,
             "system": query.systemInstruction,
-            "messages": [
-                ["role": "user", "content": blocks]
-            ],
+            "messages": messages,
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await urlSession.data(for: req)
@@ -410,9 +426,25 @@ actor ModelRouter: PlannerService {
             ])
         }
 
+        var contents: [[String: Any]] = []
+        for turn in query.historyTurns {
+            var hParts: [[String: Any]] = [["text": turn.userText]]
+            if let histImg = turn.imageJPEG {
+                hParts.append([
+                    "inline_data": [
+                        "mime_type": "image/jpeg",
+                        "data": histImg.base64EncodedString(),
+                    ]
+                ])
+            }
+            contents.append(["role": "user", "parts": hParts])
+            contents.append(["role": "model", "parts": [["text": turn.assistantJSON]]])
+        }
+        contents.append(["role": "user", "parts": parts])
+
         let body: [String: Any] = [
             "systemInstruction": ["parts": [["text": query.systemInstruction]]],
-            "contents": [["parts": parts]],
+            "contents": contents,
             "generationConfig": [
                 "responseMimeType": "application/json"
             ],
@@ -481,28 +513,43 @@ actor ModelRouter: PlannerService {
             ])
         }
 
-        func makeRequest(includeThinkingControl: Bool) throws -> URLRequest {
+        func makeRequest(includeThinkingControl: Bool, effortOverride: ReasoningEffort? = nil) throws -> URLRequest {
+            let effectiveEffort = effortOverride ?? query.effort
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
+            var messages: [[String: Any]] = [
+                ["role": "system", "content": query.systemInstruction + "\n\n" + PromptBuilder.compactJSONContract]
+            ]
+            for turn in query.historyTurns {
+                var hParts: [[String: Any]] = [["type": "text", "text": turn.userText]]
+                if let histImg = turn.imageJPEG {
+                    hParts.append([
+                        "type": "image_url",
+                        "image_url": ["url": "data:image/jpeg;base64," + histImg.base64EncodedString()],
+                    ])
+                }
+                messages.append(["role": "user", "content": hParts])
+                messages.append(["role": "assistant", "content": turn.assistantJSON])
+            }
+            messages.append(["role": "user", "content": userParts])
+
+            let maxTokens = (effectiveEffort == .none) ? 640 : 1800
             var body: [String: Any] = [
                 "model": query.model,
                 "stream": true,
                 "temperature": 0.1,
-                "max_tokens": 640,
+                "max_tokens": maxTokens,
                 "response_format": ["type": "json_object"],
-                "messages": [
-                    ["role": "system", "content": query.systemInstruction + "\n\n" + PromptBuilder.compactJSONContract],
-                    ["role": "user", "content": userParts],
-                ],
+                "messages": messages,
             ]
             if includeThinkingControl {
                 // DeepSeek V4.1 Flash defaults to thinking=enabled unless explicitly disabled!
                 // Never send both `thinking` and `reasoning_effort` simultaneously (causes 400 conflict).
-                switch query.effort {
+                switch effectiveEffort {
                 case .none:
                     body["thinking"] = ["type": "disabled"]
                 case .low, .medium:
@@ -525,6 +572,14 @@ actor ModelRouter: PlannerService {
             // Re-warm TLS/HTTP2 tunnel asynchronously after mid-stream cancellation (prevents proxy RST_STREAM cold-reconnect spike on next turn)
             Task { await self.prewarmHTTPSConnection(for: .deepSeek, baseURL: base) }
             throw CancellationError()
+        } catch let err as PlumeError where query.effort != .none && err.message.contains("返回内容为空") {
+            // DeepSeek V4.1 Flash with `reasoning_effort` + `response_format: json_object` occasionally emits whitespace-only `content`
+            // (e.g. `Turn #2` `[+111708ms]`). Retry once cleanly with `thinking: disabled` (`.none`, ~400ms)!
+            return try await streamChatCompletionsSSE(
+                request: try makeRequest(includeThinkingControl: true, effortOverride: ReasoningEffort.none),
+                providerLabel: "DeepSeek",
+                onPartialText: onPartialText
+            )
         } catch let err as PlumeError where err.message.contains("HTTP 400")
             && (err.message.contains("thinking") || err.message.contains("reasoning_effort"))
         {
@@ -579,16 +634,30 @@ actor ModelRouter: PlannerService {
             ])
         }
 
+        var compatMessages: [[String: Any]] = [
+            ["role": "system", "content": query.systemInstruction + "\n\n" + PromptBuilder.compactJSONContract]
+        ]
+        for turn in query.historyTurns {
+            var hParts: [[String: Any]] = [["type": "text", "text": turn.userText]]
+            if let histImg = turn.imageJPEG {
+                hParts.append([
+                    "type": "image_url",
+                    "image_url": ["url": "data:image/jpeg;base64," + histImg.base64EncodedString()],
+                ])
+            }
+            compatMessages.append(["role": "user", "content": hParts])
+            compatMessages.append(["role": "assistant", "content": turn.assistantJSON])
+        }
+        compatMessages.append(["role": "user", "content": userParts])
+
+        let maxTokens = (query.effort == .none) ? 640 : 1800
         let body: [String: Any] = [
             "model": query.model,
             "stream": true,
             "temperature": 0.1,
-            "max_tokens": 640,
+            "max_tokens": maxTokens,
             "response_format": ["type": "json_object"],
-            "messages": [
-                ["role": "system", "content": query.systemInstruction + "\n\n" + PromptBuilder.compactJSONContract],
-                ["role": "user", "content": userParts],
-            ],
+            "messages": compatMessages,
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         return try await streamChatCompletionsSSE(
@@ -629,6 +698,37 @@ actor ModelRouter: PlannerService {
         var rawFallbackLines: [String] = []
         var sawSSEData = false
         var sawFirstReasoningToken = false
+        var jsonDepth = 0
+        var jsonSawOpen = false
+        var jsonInString = false
+        var jsonEscaped = false
+
+        func updateJSONBalance(_ chunk: String) -> Bool {
+            for ch in chunk {
+                if jsonInString {
+                    if jsonEscaped {
+                        jsonEscaped = false
+                    } else if ch == "\\" {
+                        jsonEscaped = true
+                    } else if ch == "\"" {
+                        jsonInString = false
+                    }
+                } else {
+                    if ch == "\"" {
+                        jsonInString = true
+                    } else if ch == "{" {
+                        jsonSawOpen = true
+                        jsonDepth += 1
+                    } else if ch == "}" && jsonSawOpen {
+                        jsonDepth -= 1
+                        if jsonDepth == 0 {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
 
         for try await rawLine in bytes.lines {
             try Task.checkCancellation()
@@ -649,6 +749,11 @@ actor ModelRouter: PlannerService {
                         accumulatedContent += content
                         Stage.record(.modelDeltaReceived)
                         onPartialText?(accumulatedContent)
+                        // Stop streaming immediately once the first complete top-level JSON plan closes,
+                        // preventing multi-second hallucinated trailing turns (`user=== LIVE SCREEN...`) or duplicated JSON!
+                        if updateJSONBalance(content) {
+                            break
+                        }
                     } else if let reasoning = delta["reasoning_content"] as? String,
                         !reasoning.isEmpty, !sawFirstReasoningToken
                     {
@@ -661,6 +766,9 @@ actor ModelRouter: PlannerService {
                     accumulatedContent += content
                     Stage.record(.modelDeltaReceived)
                     onPartialText?(accumulatedContent)
+                    if updateJSONBalance(content) {
+                        break
+                    }
                 }
             } else if !sawSSEData {
                 rawFallbackLines.append(trimmed)
@@ -714,14 +822,24 @@ actor ModelRouter: PlannerService {
             formatValue = schemaObj
         }
 
+        var ollamaMessages: [[String: Any]] = [
+            ["role": "system", "content": query.systemInstruction]
+        ]
+        for turn in query.historyTurns {
+            var hm: [String: Any] = ["role": "user", "content": turn.userText]
+            if let histImg = turn.imageJPEG {
+                hm["images"] = [histImg.base64EncodedString()]
+            }
+            ollamaMessages.append(hm)
+            ollamaMessages.append(["role": "assistant", "content": turn.assistantJSON])
+        }
+        ollamaMessages.append(userMsg)
+
         let body: [String: Any] = [
             "model": query.model,
             "stream": false,
             "format": formatValue,
-            "messages": [
-                ["role": "system", "content": query.systemInstruction],
-                userMsg,
-            ],
+            "messages": ollamaMessages,
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, resp) = try await urlSession.data(for: req)

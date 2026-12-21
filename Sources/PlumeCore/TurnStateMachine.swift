@@ -59,6 +59,16 @@ public struct TaskThread: Equatable, Sendable {
         return ""
     }
 
+    /// Latest structured user utterance payload (`text`, `alternatives`, `lowConfidenceSpans`) for cross-modal `EntityGrounder`.
+    public var latestUserMetadata: (text: String, alternatives: [String], lowConfidenceSpans: [VoiceBoundary.LowConfidenceSpan])? {
+        for entry in entries.reversed() {
+            if case .user(let text, let alts, let lowConf) = entry {
+                return (text, alts, lowConf)
+            }
+        }
+        return nil
+    }
+
     private static func formatUserUtterance(
         _ text: String,
         alternatives: [String],
@@ -190,6 +200,7 @@ public struct GoalLedger: Equatable, Sendable {
     public var forbiddenDeadActions: [String] = []
     public var forbiddenDeadSignatures: Set<String> = []
     public var consecutiveNoEffectRepeats: Int = 0
+    public var consecutiveWaitTurns: Int = 0
     public var consecutiveStepFailures: Int = 0
     public var completedNoOpVerifyCount: Int = 0
 
@@ -210,6 +221,7 @@ public struct GoalLedger: Equatable, Sendable {
         self.forbiddenDeadActions = []
         self.forbiddenDeadSignatures = []
         self.consecutiveNoEffectRepeats = 0
+        self.consecutiveWaitTurns = 0
         self.consecutiveStepFailures = 0
         self.completedNoOpVerifyCount = 0
     }
@@ -424,14 +436,29 @@ public struct TurnStateMachine: Equatable, Sendable {
         return (trip, closedLoopRepeatingDeadBatch)
     }
 
+    /// Resets intra-task loop/dead-action memory when an `observe` / `AUTO_REARM` window witnessed a genuine
+    /// multi-frame dynamic transition (e.g. a full shuffle round settling back onto identical slot coordinates `#20`),
+    /// preventing legitimate consecutive selections of the same slot from tripping `forbiddenDeadActions` or `LOOP_GUARD`.
+    public mutating func resetLoopHistoryForNewObservedCycle() {
+        ledger.consecutiveNoEffectRepeats = 0
+        ledger.forbiddenDeadActions.removeAll()
+        ledger.forbiddenDeadSignatures.removeAll()
+        ledger.recentExecutedBatches.removeAll()
+        ledger.recentSemanticBatches.removeAll()
+        ledger.lastBatchSteps = []
+        ledger.lastSemanticBatch = []
+    }
+
     public mutating func recordExecutedBatch(
         steps: [AgentStep],
         semanticSignatures: [String],
-        hadMaterialVisualChange: Bool?
+        hadMaterialVisualChange: Bool?,
+        deadSummaries: [String]? = nil
     ) -> Bool {
-        if let changed = hadMaterialVisualChange, !steps.isEmpty {
+        let isReadOnlyOnly = !steps.isEmpty && steps.allSatisfy(\.isReadOnlyObservationTool)
+        if !isReadOnlyOnly, let changed = hadMaterialVisualChange, !steps.isEmpty {
             if !changed {
-                let deadSummary = steps.map(\.summary).joined(separator: " -> ")
+                let deadSummary = (deadSummaries ?? steps.map(\.summary)).joined(separator: " -> ")
                 if !deadSummary.isEmpty && !ledger.forbiddenDeadActions.contains(deadSummary) {
                     ledger.forbiddenDeadActions.append(deadSummary)
                     if ledger.forbiddenDeadActions.count > 4 {
@@ -476,12 +503,15 @@ public struct TurnStateMachine: Equatable, Sendable {
     public mutating func recordClosedLoopVerification(
         steps: [AgentStep],
         semanticSignatures: [String],
-        regime: LumaSignature.FeedbackRegime
+        regime: LumaSignature.FeedbackRegime,
+        deadSummaries: [String]? = nil
     ) {
+        let isReadOnlyOnly = !steps.isEmpty && steps.allSatisfy(\.isReadOnlyObservationTool)
+        guard !isReadOnlyOnly else { return }
         ledger.completedNoOpVerifyCount += 1
         if regime == .none {
             ledger.consecutiveNoEffectRepeats += 1
-            let deadSummary = steps.map(\.summary).joined(separator: " -> ")
+            let deadSummary = (deadSummaries ?? steps.map(\.summary)).joined(separator: " -> ")
             if !deadSummary.isEmpty && !ledger.forbiddenDeadActions.contains(deadSummary) {
                 ledger.forbiddenDeadActions.append(deadSummary)
                 if ledger.forbiddenDeadActions.count > 4 {

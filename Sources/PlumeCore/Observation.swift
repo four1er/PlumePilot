@@ -292,7 +292,7 @@ public struct UIContextSnapshot: Codable, Equatable, Sendable {
     /// Dynamic live OS scene vocabulary (`<= maxTerms` concise entity/role/app/menu identifiers, zero hardcoded word lists):
     /// Extracts active & running app names (plus structural non-parenthetical ASCII brand tokens like `"Chrome"` from `"Google Chrome"`),
     /// OS-localized AX role descriptions (`kAXRoleDescriptionAttribute`), native control labels, and live application menu command names.
-    public func extractSceneVocabulary(maxTerms: Int = 56) -> [String] {
+    public func extractSceneVocabulary(maxTerms: Int = 64) -> [String] {
         let disallowedPunctuation = CharacterSet(charactersIn: "，。！？、：；•…/\\|<>()（）【】[]\"'“”‘’*#@%$^&+=~`")
         var seen = Set<String>()
         var terms: [String] = []
@@ -377,6 +377,31 @@ public struct UIContextSnapshot: Codable, Equatable, Sendable {
                 addIdentifier(leaf)
             }
         }
+
+        // 5. Concise on-screen page entities (`windowTitle` tokens + short `link`/`heading` acronyms & labels <= 16 chars)
+        //    so Apple on-device SpeechAnalyzer biases directly to active page terms (e.g. "AAAI", "OpenReview")!
+        if let title = windowTitle, !title.isEmpty {
+            let segments = title.components(separatedBy: CharacterSet(charactersIn: "|—–-·•:"))
+            for seg in segments.prefix(3) where terms.count < maxTerms {
+                let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.count >= 2 && trimmed.count <= 18 {
+                    addIdentifier(trimmed)
+                }
+            }
+        }
+        let linkRoles: Set<String> = ["link", "heading"]
+        var addedPageEntities = 0
+        for el in elements where terms.count < maxTerms && addedPageEntities < 14 {
+            guard linkRoles.contains(el.role.lowercased()) else { continue }
+            let clean = el.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.count >= 2 && clean.count <= 14 && !clean.allSatisfy(\.isNumber) {
+                let beforeCount = terms.count
+                addIdentifier(clean)
+                if terms.count > beforeCount {
+                    addedPageEntities += 1
+                }
+            }
+        }
         return terms
     }
 }
@@ -420,6 +445,15 @@ public enum SceneGraphGeometry {
         let mainCanvasMinY = iy + ih / 6
         let mainCanvasMaxY = iy + (ih * 5) / 6
         var hasMainCanvasControl = false
+        var interiorYIntervals: [(minY: Int, maxY: Int)] = []
+        interiorYIntervals.reserveCapacity(controlBoxes.count)
+        let centralMinX = ix + (iw * 20) / 100
+        let centralMaxX = ix + (iw * 80) / 100
+        let bodyBandMinY = iy + (ih * 15) / 100
+        let bodyBandMaxY = iy + (ih * 85) / 100
+        var hasRightRailBodyControl = false
+        var centralYIntervals: [(minY: Int, maxY: Int)] = []
+        centralYIntervals.reserveCapacity(controlBoxes.count)
 
         for box in controlBoxes {
             let c = box.center
@@ -438,6 +472,17 @@ public enum SceneGraphGeometry {
             }
             guard c.x >= ix, c.x <= ix + iw, c.y >= iy, c.y <= iy + ih else { continue }
             interiorCount += 1
+            let clampedMinY = max(iy, box.y)
+            let clampedMaxY = min(iy + ih, box.y + box.height)
+            if clampedMaxY >= clampedMinY {
+                interiorYIntervals.append((clampedMinY, clampedMaxY))
+                let overlapsCentralX = min(box.x + box.width, centralMaxX) > max(box.x, centralMinX)
+                if overlapsCentralX {
+                    centralYIntervals.append((clampedMinY, clampedMaxY))
+                } else if c.x >= centralMaxX && c.y >= bodyBandMinY && c.y <= bodyBandMaxY {
+                    hasRightRailBodyControl = true
+                }
+            }
             let col = min(7, max(0, (c.x - ix) * 8 / iw))
             let row = min(5, max(0, (c.y - iy) * 6 / ih))
             let cellID = row * 8 + col
@@ -462,13 +507,37 @@ public enum SceneGraphGeometry {
         if wb.height >= 240 && occupiedBodyCells.count < 2 {
             return .sparseInterior
         }
-        // Sizable hybrid window where either:
-        // (a) an embedded sub-pane exposes AX nodes while leaving the outer shell's top header (>14% height) or left sidebar (>15% width) devoid of AX, OR
-        // (b) perimeter chrome (top header + left sidebar + bottom transport/status bar) exposes AX nodes while the central 6×4 main canvas is empty:
+        // Sizable hybrid window where:
+        // (a) an embedded sub-pane exposes AX nodes while leaving the outer shell's top header (>14% height) or left sidebar (>15% width) devoid of AX,
+        // (b) perimeter chrome exposes AX nodes while the central 6×4 main canvas is empty, OR
+        // (c) header + footer controls graze the edges while a massive middle band (>45% interior height) has zero AX nodes
+        //     (e.g. deeply nested/truncated SPA content or unindexed PDF/canvas viewport)!
         if areaRatio >= 0.22 && wb.width >= 360 && wb.height >= 280 {
             let unpopulatedTopBand = minNonCornerY == Int.max || (minNonCornerY - wb.y) > (wb.height * 14 / 100)
             let unpopulatedLeftBand = minNonCornerX == Int.max || (minNonCornerX - wb.x) > (wb.width * 15 / 100)
-            if unpopulatedTopBand || unpopulatedLeftBand || !hasMainCanvasControl {
+            func largestVerticalGap(in intervals: [(minY: Int, maxY: Int)]) -> Int {
+                guard !intervals.isEmpty else { return ih }
+                let sortedY = intervals.sorted { $0.minY < $1.minY }
+                var maxGap = 0
+                var coveredEnd = iy
+                for iv in sortedY {
+                    if iv.minY > coveredEnd {
+                        maxGap = max(maxGap, iv.minY - coveredEnd)
+                    }
+                    if iv.maxY > coveredEnd {
+                        coveredEnd = iv.maxY
+                    }
+                }
+                if (iy + ih) > coveredEnd {
+                    maxGap = max(maxGap, (iy + ih) - coveredEnd)
+                }
+                return maxGap
+            }
+            let maxVerticalGap = largestVerticalGap(in: interiorYIntervals)
+            let maxCentralVerticalGap = largestVerticalGap(in: centralYIntervals)
+            let framedEmptyCanvasHole = hasRightRailBodyControl && (maxCentralVerticalGap * 100) > (ih * 45)
+            let hugeUnindexedMiddleBand = (maxVerticalGap * 100) > (ih * 45) || framedEmptyCanvasHole
+            if unpopulatedTopBand || unpopulatedLeftBand || !hasMainCanvasControl || hugeUnindexedMiddleBand {
                 return .sparseInterior
             }
         }
@@ -973,10 +1042,10 @@ public struct LumaSignature: Equatable, Sendable {
         public let activeCellRatio: Double
         public let peakDelta: Int
 
-        /// Detects both full-screen transitions (scroll/window switch) and localized popups/menus,
-        /// while ignoring 1-2 cell blinking carets or menu-bar clock seconds.
+        /// Detects full-screen transitions, localized popups/menus, AND thin multi-cell SPA text list hydration
+        /// (`>= 3` active cells = `0.5%` area with `peakDelta >= 16`), while ignoring 1–2 cell blinking carets or clock seconds!
         public var isMaterialChange: Bool {
-            meanDelta >= 2.2 || activeCellRatio >= 0.018 || (peakDelta >= 38 && activeCellRatio >= 0.005)
+            meanDelta >= 2.2 || activeCellRatio >= 0.018 || (peakDelta >= 16 && activeCellRatio >= 0.005)
         }
 
         /// Sensitive localized post-action feedback check: detects even a single small button, play/pause icon,
@@ -1015,6 +1084,87 @@ public struct LumaSignature: Equatable, Sendable {
             meanDelta: Double(sum) / n,
             activeCellRatio: Double(active) / n,
             peakDelta: peak
+        )
+    }
+}
+
+/// Before/after semantic scene-graph delta (`UIContextSnapshot` diff) used as causal action-effect evidence
+/// alongside `LumaSignature.diff`, especially on web/canvas apps where transient pixels lag behind state changes.
+public struct UIElementDelta: Equatable, Sendable {
+    public let windowChanged: Bool
+    public let oldWindowTitle: String?
+    public let newWindowTitle: String?
+    public let removedLabels: [String]
+    public let addedLabels: [String]
+
+    public var hasStructuralChange: Bool {
+        windowChanged || !removedLabels.isEmpty || !addedLabels.isEmpty
+    }
+
+    public var compactSummary: String {
+        var parts: [String] = []
+        if windowChanged {
+            let oldT = oldWindowTitle.map { "\"\($0.prefix(36))\"" } ?? "无"
+            let newT = newWindowTitle.map { "\"\($0.prefix(36))\"" } ?? "无"
+            parts.append("窗口 \(oldT) → \(newT)")
+        }
+        if !removedLabels.isEmpty {
+            let listed = removedLabels.prefix(6).map { "\"\($0)\"" }.joined(separator: ", ")
+            parts.append("消失=[\(listed)]")
+        }
+        if !addedLabels.isEmpty {
+            let listed = addedLabels.prefix(6).map { "\"\($0)\"" }.joined(separator: ", ")
+            parts.append("新增=[\(listed)]")
+        }
+        return parts.isEmpty ? "UI标签无增减" : "UI变化: " + parts.joined(separator: " | ")
+    }
+}
+
+extension SceneGraphGeometry {
+    /// Computes meaningful before/after UI label transitions (ignoring pure window chrome and 1-char OCR noise).
+    public static func computeElementDelta(
+        before: UIContextSnapshot?,
+        after: UIContextSnapshot?
+    ) -> UIElementDelta {
+        guard let before, let after else {
+            return UIElementDelta(
+                windowChanged: false,
+                oldWindowTitle: before?.windowTitle,
+                newWindowTitle: after?.windowTitle,
+                removedLabels: [],
+                addedLabels: []
+            )
+        }
+        let appChanged = before.frontmostApp != after.frontmostApp
+        let titleChanged = (before.windowTitle ?? "") != (after.windowTitle ?? "")
+        let fsChanged = before.isFullScreen != after.isFullScreen
+        let windowChanged = appChanged || titleChanged || fsChanged
+
+        func extractLabels(from snap: UIContextSnapshot) -> (ordered: [String], lowered: Set<String>) {
+            var seen = Set<String>()
+            var ordered: [String] = []
+            for el in snap.elements where el.role != "window" {
+                let clean = UIElementSnapshot.sanitizeText(el.label, maxLength: 28)
+                guard clean.count >= 2 else { continue }
+                let key = clean.lowercased()
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                ordered.append(clean)
+            }
+            return (ordered, seen)
+        }
+
+        let b = extractLabels(from: before)
+        let a = extractLabels(from: after)
+        let removed = b.ordered.filter { !a.lowered.contains($0.lowercased()) }
+        let added = a.ordered.filter { !b.lowered.contains($0.lowercased()) }
+
+        return UIElementDelta(
+            windowChanged: windowChanged,
+            oldWindowTitle: before.windowTitle ?? before.frontmostApp,
+            newWindowTitle: after.windowTitle ?? after.frontmostApp,
+            removedLabels: Array(removed.prefix(8)),
+            addedLabels: Array(added.prefix(8))
         )
     }
 }

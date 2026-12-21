@@ -45,7 +45,7 @@ struct TurnTrace: Identifiable, Sendable {
     let userText: String
     let provider: String
     let model: String
-    let effort: String
+    var effort: String
     var isIncremental: Bool
 
     // Full-pipeline stage latencies (milliseconds)
@@ -258,13 +258,73 @@ final class DebugTraceStore: ObservableObject {
 
     func persistSnapshotIfDebug() {
         guard CommandLine.arguments.contains("--debug") else { return }
-        let markdown = exportDiagnosticMarkdown(for: nil, maxRecentTurns: 12)
+        let markdown = exportDiagnosticMarkdown(for: nil, maxRecentTurns: 40)
         Task.detached(priority: .utility) {
             let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".plumepilot", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let fileURL = dir.appendingPathComponent("latest-debug-trace.md")
             try? Data(markdown.utf8).write(to: fileURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
+    }
+
+    /// Persists the latest 5 temporal tracking runs (3×3 filmstrip JPEG + Markdown report + raw scores JSON)
+    /// under `~/.plumepilot/temporal-history/` when `--debug` is enabled so later desktop turns never evict them.
+    nonisolated static func persistTemporalHistoryIfDebug(
+        analysis: TemporalObservationAnalysis,
+        filmstripJPEG: Data?,
+        source: String
+    ) {
+        guard CommandLine.arguments.contains("--debug") else { return }
+        let report = analysis.promptReport
+        let scores = analysis.revealScores
+        let tracks = analysis.tracks
+        let metaSummary: String = """
+        source=\(source)
+        durationMs=\(analysis.durationMs)
+        totalFrames=\(analysis.totalFrames)
+        motionDetected=\(analysis.motionDetected)
+        settledCleanly=\(analysis.settledCleanly)
+        peakMotionRatio=\(String(format: "%.4f", analysis.peakMotionRatio))
+        revealFrameIndex=\(analysis.revealFrameIndex)
+        preShuffleFrameIndex=\(analysis.preShuffleFrameIndex)
+        hasHighConfidenceRevealWinner=\(analysis.hasHighConfidenceRevealWinner)
+        hasSustainedLateralMotion=\(analysis.hasSustainedLateralMotion)
+        revealScores=\(scores.map { String(format: "%.1f", $0) }.joined(separator: ", "))
+        \(analysis.debugDiagnostics.isEmpty ? "" : "tracker=\(analysis.debugDiagnostics)")
+        tracks:
+        \(tracks.map { "  \($0.id) init=(\($0.initialCenter.x),\($0.initialCenter.y)) final=(\($0.finalCenter.x),\($0.finalCenter.y)) swaps=\($0.swapCount) reveal=\($0.hadPreMotionRevealActivity) score=\(String(format: "%.1f", $0.revealScore)) cycle=\($0.cycleConsistent) conf=\(String(format: "%.2f", $0.confidence))" }.joined(separator: "\n"))
+
+        \(report)
+        """
+        let stampFormatter = DateFormatter()
+        stampFormatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let stamp = stampFormatter.string(from: Date())
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let histDir = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent(".plumepilot", isDirectory: true)
+                .appendingPathComponent("temporal-history", isDirectory: true)
+            try? fm.createDirectory(at: histDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let mdURL = histDir.appendingPathComponent("\(stamp)-\(source).md")
+            try? Data(metaSummary.utf8).write(to: mdURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mdURL.path)
+            if let jpg = filmstripJPEG {
+                let jpgURL = histDir.appendingPathComponent("\(stamp)-\(source).jpg")
+                try? jpg.write(to: jpgURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: jpgURL.path)
+            }
+            // Retain strictly the newest 5 runs (10 files max)
+            if let files = try? fm.contentsOfDirectory(at: histDir, includingPropertiesForKeys: nil) {
+                let mdFiles = files.filter { $0.pathExtension == "md" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                if mdFiles.count > 5 {
+                    for oldMD in mdFiles.prefix(mdFiles.count - 5) {
+                        let base = oldMD.deletingPathExtension().lastPathComponent
+                        try? fm.removeItem(at: oldMD)
+                        try? fm.removeItem(at: histDir.appendingPathComponent("\(base).jpg"))
+                    }
+                }
+            }
         }
     }
 }
